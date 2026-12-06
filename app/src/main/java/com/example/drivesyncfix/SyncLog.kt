@@ -25,6 +25,9 @@ interface SyncLogDao {
     @Query("SELECT * FROM sync_logs ORDER BY timestamp DESC LIMIT :limit")
     fun getRecent(limit: Int = 200): List<SyncLog>
 
+    @Query("SELECT * FROM sync_logs ORDER BY timestamp DESC LIMIT :limit")
+    fun observeRecent(limit: Int = 500): kotlinx.coroutines.flow.Flow<List<SyncLog>>
+
     @Query("SELECT * FROM sync_logs WHERE action = :action ORDER BY timestamp DESC LIMIT :limit")
     fun getByAction(action: String, limit: Int = 200): List<SyncLog>
 
@@ -42,6 +45,9 @@ interface SyncLogDao {
 
     @Query("SELECT COUNT(DISTINCT filePath) FROM sync_logs WHERE action = 'failed'")
     fun countFailedFiles(): Int
+
+    @Query("SELECT COUNT(DISTINCT filePath) FROM sync_logs WHERE action = 'failed'")
+    fun observeFailedCount(): kotlinx.coroutines.flow.Flow<Int>
 
     @Query("DELETE FROM sync_logs WHERE filePath = :path AND action = 'failed'")
     fun removeFailed(path: String)

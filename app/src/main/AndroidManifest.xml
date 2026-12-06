@@ -34,16 +34,6 @@
             </intent-filter>
         </activity>
 
-        <activity
-            android:name=".SyncHistoryActivity"
-            android:exported="false"
-            android:parentActivityName=".MainActivity" />
-
-        <activity
-            android:name=".SyncPairDetailActivity"
-            android:exported="false"
-            android:parentActivityName=".MainActivity" />
-
         <service
             android:name="androidx.work.impl.foreground.SystemForegroundService"
             android:foregroundServiceType="dataSync"

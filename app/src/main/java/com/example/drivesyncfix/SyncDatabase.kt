@@ -45,6 +45,12 @@ interface SyncPairDao {
     @Query("SELECT * FROM sync_pairs ORDER BY id")
     fun getAll(): List<SyncPair>
 
+    @Query("SELECT * FROM sync_pairs ORDER BY id")
+    fun observeAll(): kotlinx.coroutines.flow.Flow<List<SyncPair>>
+
+    @Query("SELECT * FROM sync_pairs WHERE id = :id LIMIT 1")
+    fun findById(id: Long): SyncPair?
+
     @Insert
     fun insert(pair: SyncPair): Long
 

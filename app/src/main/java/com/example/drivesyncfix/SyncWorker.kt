@@ -9,6 +9,9 @@ import androidx.work.CoroutineWorker
 import androidx.work.Data
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
+import com.example.drivesyncfix.data.SyncSettings
+import com.example.drivesyncfix.data.SyncSettingsRepository
+import com.example.drivesyncfix.domain.TransferSlotParser
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import java.io.File
@@ -36,9 +39,10 @@ class SyncWorker(
 
     companion object {
         const val WORK_NAME_MANUAL_SYNC = "manual_sync"
+        const val WORK_NAME_PERIODIC_SYNC = "daily_sync"
         private const val NOTIFICATION_CHANNEL_ID = "sync_channel"
         private const val NOTIFICATION_ID = 1001
-        const val PARALLEL_UPLOADS = 4
+        const val PARALLEL_UPLOADS = SyncSettings.DEFAULT_PARALLEL_UPLOADS
 
         // Progress data keys
         const val KEY_STATUS = "status"
@@ -51,13 +55,25 @@ class SyncWorker(
         const val KEY_FILES_FAILED = "files_failed"
         const val KEY_FORCE_SYNC = "force_sync"
         const val KEY_RETRY_FAILED_ONLY = "retry_failed_only"
+        const val KEY_TARGET_PAIR_ID = "target_pair_id"
 
-        // Active simultaneous transfer slots
+        // Active simultaneous transfer slots (supports 1..6 configurable workers)
         const val KEY_ACTIVE_COUNT = "active_count"
         const val KEY_SLOT_0 = "slot_0"
         const val KEY_SLOT_1 = "slot_1"
         const val KEY_SLOT_2 = "slot_2"
         const val KEY_SLOT_3 = "slot_3"
+        const val KEY_SLOT_4 = "slot_4"
+        const val KEY_SLOT_5 = "slot_5"
+
+        val SLOT_KEYS = listOf(
+            KEY_SLOT_0,
+            KEY_SLOT_1,
+            KEY_SLOT_2,
+            KEY_SLOT_3,
+            KEY_SLOT_4,
+            KEY_SLOT_5
+        )
 
         const val STATUS_SCANNING = "scanning"
         const val STATUS_SYNCING = "syncing"
@@ -117,19 +133,40 @@ class SyncWorker(
         val db = SyncDatabase.getInstance(applicationContext)
         val syncedDao = db.syncedFileDao()
         val logDao = db.syncLogDao()
-        val pairs = db.syncPairDao().getAll()
+        val settingsRepo = SyncSettingsRepository(applicationContext)
+        val currentSettings = settingsRepo.currentSettings()
+        val parallelWorkers = currentSettings.parallelUploads.coerceIn(
+            SyncSettings.MIN_PARALLEL_UPLOADS,
+            SyncSettings.MAX_PARALLEL_UPLOADS
+        )
+
+        val allPairs = db.syncPairDao().getAll()
+        val targetPairId = inputData.getLong(KEY_TARGET_PAIR_ID, -1L)
+        val pairs = if (targetPairId > 0L) {
+            allPairs.filter { it.id == targetPairId }
+        } else {
+            allPairs
+        }
 
         if (pairs.isEmpty()) {
-            reportProgress(STATUS_FAILED, "No sync folders configured", "", 0, 0, 0, 0, 0)
+            val message = if (targetPairId > 0L) {
+                "Selected sync folder no longer exists"
+            } else {
+                "No sync folders configured"
+            }
+            reportProgress(STATUS_FAILED, message, "", 0, 0, 0, 0, 0)
             return Result.failure(
                 Data.Builder()
                     .putString(KEY_STATUS, STATUS_FAILED)
-                    .putString("error", "No sync folders configured")
+                    .putString("error", message)
                     .build()
             )
         }
 
-        val scanner = FileScanner()
+        val scanner = FileScanner(
+            excludedDirNames = settingsRepo.effectiveExcludedDirs(currentSettings),
+            excludedExtensions = settingsRepo.effectiveExcludedExtensions(currentSettings)
+        )
         val uploadManager = DriveUploadManager(applicationContext) {
             AuthManager.getFreshAccessToken(applicationContext)
         }
@@ -286,12 +323,12 @@ class SyncWorker(
             }
         }
 
-        // ═══════ Phase 3: Simultaneous 4-thread parallel uploads ═══════
+        // ═══════ Phase 3: Simultaneous parallel uploads ═══════
         val toUploadCount = filesToUpload.size
         val alreadySkipped = atomicSkipped.get()
         reportProgress(
             STATUS_SYNCING,
-            "Uploading $toUploadCount files (4 simultaneous)…",
+            "Uploading $toUploadCount files ($parallelWorkers simultaneous)…",
             "",
             alreadySkipped,
             totalFiles,
@@ -299,7 +336,7 @@ class SyncWorker(
             alreadySkipped,
             0
         )
-        safeSetForeground("Uploading $toUploadCount files (4 parallel)…")
+        safeSetForeground("Uploading $toUploadCount files ($parallelWorkers parallel)…")
 
         val uploadChannel = Channel<UploadTask>(Channel.UNLIMITED)
         for (task in filesToUpload) {
@@ -334,7 +371,7 @@ class SyncWorker(
         }
 
         coroutineScope {
-            val workers = List(PARALLEL_UPLOADS) { slotIndex ->
+            val workers = List(parallelWorkers) { slotIndex ->
                 launch(Dispatchers.IO) {
                     for (task in uploadChannel) {
                         if (isStopped) break
@@ -480,16 +517,14 @@ class SyncWorker(
                 .putInt(KEY_FILES_FAILED, failed)
                 .putInt(KEY_ACTIVE_COUNT, activeSlots.size)
 
-            for (i in 0 until PARALLEL_UPLOADS) {
+            for (i in SLOT_KEYS.indices) {
                 val slot = activeSlots[i]
-                val key = when (i) {
-                    0 -> KEY_SLOT_0
-                    1 -> KEY_SLOT_1
-                    2 -> KEY_SLOT_2
-                    else -> KEY_SLOT_3
-                }
+                val key = SLOT_KEYS[i]
                 if (slot != null) {
-                    builder.putString(key, "${slot.fileName}|${slot.bytesUploaded}|${slot.totalBytes}")
+                    builder.putString(
+                        key,
+                        TransferSlotParser.encodeSlot(slot.fileName, slot.bytesUploaded, slot.totalBytes)
+                    )
                 } else {
                     builder.putString(key, "")
                 }

@@ -1,10 +1,12 @@
 package com.example.drivesyncfix
 
 import android.app.Application
+import com.example.drivesyncfix.data.SyncRepository
+import com.example.drivesyncfix.data.SyncSettingsRepository
 
 class SyncDriveApp : Application() {
-    override fun onCreate() {
-        super.onCreate()
-        ThemeManager.applyTheme(this)
-    }
+
+    val database: SyncDatabase by lazy { SyncDatabase.getInstance(this) }
+    val syncRepository: SyncRepository by lazy { SyncRepository(database) }
+    val settingsRepository: SyncSettingsRepository by lazy { SyncSettingsRepository(this) }
 }

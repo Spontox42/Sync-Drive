@@ -65,4 +65,15 @@ object AuthManager {
         cachedToken = newToken
         return newToken
     }
+
+    fun clearCachedToken() {
+        cachedToken = null
+    }
+
+    fun signOut(context: Context, onComplete: () -> Unit) {
+        clearCachedToken()
+        getSignInClient(context).signOut().addOnCompleteListener {
+            onComplete()
+        }
+    }
 }

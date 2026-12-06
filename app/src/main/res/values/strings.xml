@@ -1,19 +1,22 @@
 <resources>
     <string name="app_name">SyncDrive</string>
+    <string name="app_subtitle_default">Google Drive Cloud Sync</string>
+    <string name="tab_status">Status</string>
+    <string name="tab_folders">Folders</string>
+    <string name="tab_history">History</string>
     <string name="not_signed_in">Not signed in</string>
-    <string name="sign_in">Sign In with Google</string>
-    <string name="sign_in_google">Sign in with Google</string>
+    <string name="sign_in">Sign In</string>
+    <string name="sign_out">Sign Out</string>
     <string name="storage_permission_header">All-Files Storage Access Required</string>
-    <string name="storage_permission_desc">SyncDrive requires access to your device files to discover and sync them reliably to Google Drive without skipping any files.</string>
+    <string name="storage_permission_desc">SyncDrive requires access to your device files to discover and mirror them reliably to Google Drive without skipping any folders.</string>
     <string name="grant_storage_permission">Grant Storage Access</string>
-    <string name="grant_storage">Grant all-files storage access</string>
-    <string name="sync_folders_header">Synced folders (Device ➔ Google Drive):</string>
-    <string name="add_sync_folder">+ Add Sync Folder Pair</string>
+    <string name="add_sync_folder">Add Sync Folder Pair</string>
     <string name="sync_now">Sync Now</string>
     <string name="cancel_sync">Cancel Sync</string>
-    <string name="schedule_daily">Schedule Periodic Sync</string>
-    <string name="view_sync_history">View Sync History</string>
-    <string name="sync_idle">Idle</string>
+    <string name="sync_idle">Ready to Sync</string>
     <string name="sync_complete">Sync Complete</string>
     <string name="syncing">Syncing…</string>
+    <string name="settings_title">Sync Settings</string>
+    <string name="search_history_placeholder">Search files, folders, or errors…</string>
+    <string name="search_files_placeholder">Search files or relative paths…</string>
 </resources>
