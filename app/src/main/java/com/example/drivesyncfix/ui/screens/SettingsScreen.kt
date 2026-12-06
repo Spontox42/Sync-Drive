@@ -23,6 +23,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FilterList
@@ -76,6 +77,8 @@ fun SettingsScreen(
     settings: SyncSettings,
     signedInEmail: String?,
     isSyncing: Boolean,
+    packageName: String,
+    sha1Fingerprint: String?,
     onBackClick: () -> Unit,
     onThemeModeChange: (ThemeMode) -> Unit,
     onParallelUploadsChange: (Int) -> Unit,
@@ -85,7 +88,8 @@ fun SettingsScreen(
     onRemoveExcludedExtension: (String) -> Unit,
     onResetCustomExclusions: () -> Unit,
     onForceFullResyncConfirmed: () -> Unit,
-    onSignOutConfirmed: () -> Unit
+    onSignOutConfirmed: () -> Unit,
+    onCopyFingerprint: (String) -> Unit
 ) {
     var newDirInput by remember { mutableStateOf("") }
     var newExtInput by remember { mutableStateOf("") }
@@ -476,6 +480,54 @@ fun SettingsScreen(
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text("Sign Out of Google Account")
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Text("Google Cloud OAuth Info", style = MaterialTheme.typography.labelLarge)
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "Package: $packageName",
+                                style = MonoPathStyle,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (!sha1Fingerprint.isNullOrBlank()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "SHA-1: $sha1Fingerprint",
+                                        style = MonoPathStyle,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    IconButton(
+                                        onClick = { onCopyFingerprint(sha1Fingerprint) },
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .testTag("settings_copy_sha1_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.ContentCopy,
+                                            contentDescription = "Copy SHA-1 fingerprint",
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }

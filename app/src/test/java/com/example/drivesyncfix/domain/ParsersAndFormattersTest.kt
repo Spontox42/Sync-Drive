@@ -130,4 +130,10 @@ class ParsersAndFormattersTest {
         assertEquals("raw", SyncSettingsRepository.normalizeExcludedExtension("RAW"))
         assertNull(SyncSettingsRepository.normalizeExcludedExtension(" ... "))
     }
+
+    @Test
+    fun `formats sha1 digest bytes as uppercase colon separated hex`() {
+        val sample = byteArrayOf(0xCA.toByte(), 0x4A, 0x05, 0x0F, 0xFF.toByte())
+        assertEquals("CA:4A:05:0F:FF", com.example.drivesyncfix.AuthManager.formatSha1Bytes(sample))
+    }
 }

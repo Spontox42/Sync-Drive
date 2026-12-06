@@ -1,12 +1,16 @@
 package com.example.drivesyncfix
 
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
 import com.google.android.gms.auth.GoogleAuthUtil
 import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInAccount
 import com.google.android.gms.auth.api.signin.GoogleSignInClient
 import com.google.android.gms.auth.api.signin.GoogleSignInOptions
 import com.google.android.gms.common.api.Scope
+import java.security.MessageDigest
+import java.util.Locale
 
 /**
  * Wraps Google Sign-In + access token retrieval for Drive API calls.
@@ -16,17 +20,6 @@ import com.google.android.gms.common.api.Scope
  */
 object AuthManager {
 
-    // Full Drive access -- needed because we're writing into a pre-existing folder
-    // (your current upload destination with prior data in it), not one this app
-    // creates itself. drive.file scope can't see/write into folders it didn't
-    // create or that weren't explicitly granted via the Google Picker, so it
-    // won't work for "use my existing folder" without extra picker plumbing.
-    //
-    // This is fine for personal/sideloaded use -- you'll see a one-time
-    // "Google hasn't verified this app" warning during sign-in since you're
-    // using your own unreviewed OAuth client. Click Advanced -> Go to
-    // DriveSyncFix (unsafe) to proceed. That warning exists because Google
-    // hasn't reviewed the app, not because anything is actually wrong with it.
     private const val DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
 
     fun getSignInClient(context: Context): GoogleSignInClient {
@@ -74,6 +67,42 @@ object AuthManager {
         clearCachedToken()
         getSignInClient(context).signOut().addOnCompleteListener {
             onComplete()
+        }
+    }
+
+    /**
+     * Reads the current APK's signing certificate SHA-1 fingerprint formatted as AA:BB:CC:...
+     * Used to help users register the exact matching Android OAuth Client ID in Google Cloud Console.
+     */
+    @Suppress("DEPRECATION")
+    fun getAppSigningSha1(context: Context): String? {
+        return runCatching {
+            val pm = context.packageManager
+            val certBytes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val info = pm.getPackageInfo(
+                    context.packageName,
+                    PackageManager.GET_SIGNING_CERTIFICATES
+                )
+                val signingInfo = info.signingInfo
+                val sigs = if (signingInfo?.hasMultipleSigners() == true) {
+                    signingInfo.apkContentsSigners
+                } else {
+                    signingInfo?.signingCertificateHistory
+                }
+                sigs?.firstOrNull()?.toByteArray()
+            } else {
+                val info = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES)
+                info.signatures?.firstOrNull()?.toByteArray()
+            } ?: return@runCatching null
+
+            val digest = MessageDigest.getInstance("SHA-1").digest(certBytes)
+            formatSha1Bytes(digest)
+        }.getOrNull()
+    }
+
+    fun formatSha1Bytes(digest: ByteArray): String {
+        return digest.joinToString(":") { byte ->
+            String.format(Locale.US, "%02X", byte.toInt() and 0xFF)
         }
     }
 }

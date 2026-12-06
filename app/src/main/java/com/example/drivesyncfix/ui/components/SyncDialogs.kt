@@ -573,3 +573,86 @@ fun IntervalPickerDialog(
         }
     )
 }
+
+@Composable
+fun OAuthSetupDialog(
+    packageName: String,
+    sha1Fingerprint: String?,
+    onCopyText: (label: String, value: String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Google OAuth Setup Required") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Google Sign-In returned error 10 (DEVELOPER_ERROR). Google Cloud requires an Android OAuth 2.0 Client ID matching this APK's package name and SHA-1 fingerprint:",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = MaterialTheme.shapes.small,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "Package Name",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = packageName,
+                            style = MonoPathStyle
+                        )
+                        if (!sha1Fingerprint.isNullOrBlank()) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            Text(
+                                text = "APK SHA-1 Fingerprint",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = sha1Fingerprint,
+                                style = MonoPathStyle
+                            )
+                        }
+                    }
+                }
+
+                Text(
+                    text = "1. Open Google Cloud Console → APIs & Services → Enable Google Drive API.\n" +
+                        "2. Configure OAuth Consent Screen and add your email under Test Users.\n" +
+                        "3. Create Credentials → OAuth Client ID (Android) with the package name and SHA-1 above.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        confirmButton = {
+            if (!sha1Fingerprint.isNullOrBlank()) {
+                Button(
+                    onClick = { onCopyText("SHA-1 fingerprint", sha1Fingerprint) },
+                    modifier = Modifier.testTag("oauth_dialog_copy_sha1")
+                ) {
+                    Text("Copy SHA-1")
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("oauth_dialog_close")
+            ) {
+                Text("Close")
+            }
+        }
+    )
+}

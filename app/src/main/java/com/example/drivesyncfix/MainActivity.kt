@@ -1,5 +1,8 @@
 package com.example.drivesyncfix
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -86,6 +89,7 @@ import com.example.drivesyncfix.ui.components.AddFolderSourceSheet
 import com.example.drivesyncfix.ui.components.DeviceFolderBrowserDialog
 import com.example.drivesyncfix.ui.components.DriveDestinationDialog
 import com.example.drivesyncfix.ui.components.ManualPathDialog
+import com.example.drivesyncfix.ui.components.OAuthSetupDialog
 import com.example.drivesyncfix.ui.components.ThemePickerDialog
 import com.example.drivesyncfix.ui.navigation.FolderDetailRoute
 import com.example.drivesyncfix.ui.navigation.FoldersRoute
@@ -99,7 +103,9 @@ import com.example.drivesyncfix.ui.screens.SettingsScreen
 import com.example.drivesyncfix.ui.screens.StatusScreen
 import com.example.drivesyncfix.ui.theme.SyncDriveTheme
 import com.google.android.gms.auth.api.signin.GoogleSignIn
+import com.google.android.gms.auth.api.signin.GoogleSignInStatusCodes
 import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.CommonStatusCodes
 import java.io.File
 
 class MainActivity : ComponentActivity() {
@@ -159,7 +165,16 @@ private fun SyncDriveAppRoot(
     var showFolderBrowser by remember { mutableStateOf(false) }
     var showManualPathDialog by remember { mutableStateOf(false) }
     var showSafRestrictedDialog by remember { mutableStateOf(false) }
+    var showOAuthSetupDialog by remember { mutableStateOf(false) }
     var pendingDriveDestinationFolder by remember { mutableStateOf<File?>(null) }
+
+    val appSigningSha1 = remember(context) { AuthManager.getAppSigningSha1(context) }
+
+    val copyToClipboard: (String, String) -> Unit = { label, value ->
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        clipboard?.setPrimaryClip(ClipData.newPlainText(label, value))
+        viewModel.emitMessage("Copied $label")
+    }
 
     // Refresh account & storage permission whenever Activity resumes
     DisposableEffect(lifecycleOwner) {
@@ -189,7 +204,22 @@ private fun SyncDriveAppRoot(
                 viewModel.emitMessage("Connected to Google Drive")
             }
             .onFailure { err ->
-                viewModel.emitMessage("Sign-in failed: ${err.message ?: "Cancelled"}")
+                val apiException = err as? ApiException
+                when (apiException?.statusCode) {
+                    CommonStatusCodes.DEVELOPER_ERROR -> {
+                        showOAuthSetupDialog = true
+                    }
+                    GoogleSignInStatusCodes.SIGN_IN_CANCELLED,
+                    CommonStatusCodes.CANCELED -> {
+                        viewModel.emitMessage("Sign-in cancelled")
+                    }
+                    CommonStatusCodes.NETWORK_ERROR -> {
+                        viewModel.emitMessage("Network error during Google Sign-In")
+                    }
+                    else -> {
+                        viewModel.emitMessage("Sign-in failed (${apiException?.statusCode ?: "error"}): ${err.message ?: "Unknown error"}")
+                    }
+                }
             }
     }
 
@@ -472,6 +502,8 @@ private fun SyncDriveAppRoot(
                         settings = settings,
                         signedInEmail = signedInEmail,
                         isSyncing = syncState.isSyncing,
+                        packageName = context.packageName,
+                        sha1Fingerprint = appSigningSha1,
                         onBackClick = { navController.popBackStack() },
                         onThemeModeChange = viewModel::setThemeMode,
                         onParallelUploadsChange = viewModel::setParallelUploads,
@@ -483,7 +515,8 @@ private fun SyncDriveAppRoot(
                         onForceFullResyncConfirmed = {
                             viewModel.triggerSyncNow(forceSync = true)
                         },
-                        onSignOutConfirmed = viewModel::signOut
+                        onSignOutConfirmed = viewModel::signOut,
+                        onCopyFingerprint = { sha1 -> copyToClipboard("SHA-1 fingerprint", sha1) }
                     )
                 }
             }
@@ -569,6 +602,15 @@ private fun SyncDriveAppRoot(
                 pendingDriveDestinationFolder = null
                 viewModel.addSyncPair(folder.path, driveId)
             }
+        )
+    }
+
+    if (showOAuthSetupDialog) {
+        OAuthSetupDialog(
+            packageName = context.packageName,
+            sha1Fingerprint = appSigningSha1,
+            onCopyText = copyToClipboard,
+            onDismiss = { showOAuthSetupDialog = false }
         )
     }
 }
