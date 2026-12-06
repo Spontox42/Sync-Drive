@@ -200,18 +200,65 @@ class SyncModeAndStorageTest {
         assertEquals(StorageUsageSeverity.NORMAL, zeroTotal.severity)
     }
 
-    // ═══════ SyncLogFilter ═══════
+    // ═══════ SyncLogFilter (All, Success, Errors) ═══════
 
     @Test
-    fun `sync log filter matches uploaded downloaded moved skipped and failed actions`() {
+    fun `sync log filter toggles between all logs, success operations, and errors`() {
         assertTrue(SyncLogFilter.ALL.matches("uploaded"))
-        assertTrue(SyncLogFilter.UPLOADED.matches("uploaded"))
-        assertFalse(SyncLogFilter.UPLOADED.matches("downloaded"))
-        assertTrue(SyncLogFilter.DOWNLOADED.matches("downloaded"))
-        assertTrue(SyncLogFilter.MOVED.matches("moved_to_drive"))
-        assertTrue(SyncLogFilter.MOVED.matches("moved_to_local"))
-        assertFalse(SyncLogFilter.MOVED.matches("uploaded"))
-        assertTrue(SyncLogFilter.SKIPPED.matches("skipped"))
-        assertTrue(SyncLogFilter.FAILED.matches("failed"))
+        assertTrue(SyncLogFilter.ALL.matches("failed"))
+        assertTrue(SyncLogFilter.ALL.matches("conflict"))
+
+        assertTrue(SyncLogFilter.SUCCESS.matches("uploaded"))
+        assertTrue(SyncLogFilter.SUCCESS.matches("downloaded"))
+        assertTrue(SyncLogFilter.SUCCESS.matches("moved_to_drive"))
+        assertTrue(SyncLogFilter.SUCCESS.matches("moved_to_local"))
+        assertTrue(SyncLogFilter.SUCCESS.matches("skipped"))
+        assertFalse(SyncLogFilter.SUCCESS.matches("failed"))
+        assertFalse(SyncLogFilter.SUCCESS.matches("conflict"))
+
+        assertTrue(SyncLogFilter.ERRORS.matches("failed"))
+        assertFalse(SyncLogFilter.ERRORS.matches("uploaded"))
+        assertFalse(SyncLogFilter.ERRORS.matches("downloaded"))
+    }
+
+    // ═══════ SyncConflictEvaluator ═══════
+
+    @Test
+    fun `conflict evaluator detects divergent snapshots and recommends newest-wins default`() {
+        val localOlder = LocalFileSnapshot(size = 1000L, lastModifiedMs = 10_000L)
+        val remoteNewer = RemoteFileSnapshot(driveFileId = "r1", size = 1500L, modifiedTimeMs = 18_000L)
+        val localSame = LocalFileSnapshot(size = 1500L, lastModifiedMs = 18_500L)
+
+        assertTrue(SyncConflictEvaluator.isTwoWayConflict(localOlder, remoteNewer))
+        assertFalse(SyncConflictEvaluator.isTwoWayConflict(localSame, remoteNewer))
+        assertFalse(SyncConflictEvaluator.isTwoWayConflict(localOlder, null))
+        assertFalse(SyncConflictEvaluator.isTwoWayConflict(null, remoteNewer))
+
+        assertEquals(
+            ConflictResolutionChoice.KEEP_REMOTE,
+            SyncConflictEvaluator.recommendedDefaultChoice(localOlder, remoteNewer)
+        )
+
+        val localNewer = LocalFileSnapshot(size = 2000L, lastModifiedMs = 25_000L)
+        assertEquals(
+            ConflictResolutionChoice.KEEP_LOCAL,
+            SyncConflictEvaluator.recommendedDefaultChoice(localNewer, remoteNewer)
+        )
+    }
+
+    @Test
+    fun `conflictCopyFileName preserves extension cleanly`() {
+        assertEquals(
+            "notes (conflict).txt",
+            SyncConflictEvaluator.conflictCopyFileName("notes.txt")
+        )
+        assertEquals(
+            "archive.tar (conflict).gz",
+            SyncConflictEvaluator.conflictCopyFileName("archive.tar.gz")
+        )
+        assertEquals(
+            "README (conflict)",
+            SyncConflictEvaluator.conflictCopyFileName("README")
+        )
     }
 }

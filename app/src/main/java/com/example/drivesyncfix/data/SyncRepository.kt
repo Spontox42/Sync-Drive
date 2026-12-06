@@ -1,9 +1,11 @@
 package com.example.drivesyncfix.data
 
+import com.example.drivesyncfix.SyncConflict
 import com.example.drivesyncfix.SyncDatabase
 import com.example.drivesyncfix.SyncLog
 import com.example.drivesyncfix.SyncPair
 import com.example.drivesyncfix.SyncedFile
+import com.example.drivesyncfix.domain.SyncMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
@@ -20,6 +22,12 @@ class SyncRepository(private val database: SyncDatabase) {
 
     fun observeFailedCount(): Flow<Int> = database.syncLogDao().observeFailedCount()
 
+    fun observePendingConflicts(): Flow<List<SyncConflict>> =
+        database.syncConflictDao().observePending()
+
+    fun observePendingConflictCount(): Flow<Int> =
+        database.syncConflictDao().observePendingCount()
+
     suspend fun getAllPairs(): List<SyncPair> = withContext(Dispatchers.IO) {
         database.syncPairDao().getAll()
     }
@@ -31,7 +39,8 @@ class SyncRepository(private val database: SyncDatabase) {
     suspend fun addPair(
         localPath: String,
         driveFolderId: String,
-        syncMode: com.example.drivesyncfix.domain.SyncMode = com.example.drivesyncfix.domain.SyncMode.TWO_WAY
+        driveFolderName: String = driveFolderId,
+        syncMode: SyncMode = SyncMode.TWO_WAY
     ): Long =
         withContext(Dispatchers.IO) {
             database.syncPairDao().insert(
@@ -39,7 +48,7 @@ class SyncRepository(private val database: SyncDatabase) {
                     localPath = localPath,
                     localDisplayName = localPath,
                     driveFolderId = driveFolderId,
-                    driveFolderName = driveFolderId,
+                    driveFolderName = driveFolderName.ifBlank { driveFolderId },
                     syncMode = syncMode.name
                 )
             )
@@ -47,12 +56,13 @@ class SyncRepository(private val database: SyncDatabase) {
 
     suspend fun updatePairSyncMode(
         pairId: Long,
-        syncMode: com.example.drivesyncfix.domain.SyncMode
+        syncMode: SyncMode
     ) = withContext(Dispatchers.IO) {
         database.syncPairDao().updateSyncMode(pairId, syncMode.name)
     }
 
     suspend fun removePair(pairId: Long) = withContext(Dispatchers.IO) {
+        database.syncConflictDao().deleteForPair(pairId)
         database.syncPairDao().delete(pairId)
     }
 

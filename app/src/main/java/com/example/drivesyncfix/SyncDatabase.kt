@@ -67,11 +67,16 @@ interface SyncPairDao {
     fun delete(id: Long)
 }
 
-@Database(entities = [SyncedFile::class, SyncPair::class, SyncLog::class], version = 5, exportSchema = false)
+@Database(
+    entities = [SyncedFile::class, SyncPair::class, SyncLog::class, SyncConflict::class],
+    version = 6,
+    exportSchema = false
+)
 abstract class SyncDatabase : RoomDatabase() {
     abstract fun syncedFileDao(): SyncedFileDao
     abstract fun syncPairDao(): SyncPairDao
     abstract fun syncLogDao(): SyncLogDao
+    abstract fun syncConflictDao(): SyncConflictDao
 
     companion object {
         @Volatile private var INSTANCE: SyncDatabase? = null
@@ -84,6 +89,34 @@ abstract class SyncDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `sync_conflicts` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `pairId` INTEGER NOT NULL,
+                        `pairName` TEXT NOT NULL,
+                        `fileName` TEXT NOT NULL,
+                        `relativePath` TEXT NOT NULL,
+                        `localPath` TEXT NOT NULL,
+                        `driveFileId` TEXT NOT NULL,
+                        `driveFolderId` TEXT NOT NULL,
+                        `localSize` INTEGER NOT NULL,
+                        `localModifiedMs` INTEGER NOT NULL,
+                        `remoteSize` INTEGER NOT NULL,
+                        `remoteModifiedMs` INTEGER NOT NULL,
+                        `defaultChoice` TEXT NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `resolvedChoice` TEXT,
+                        `detectedAt` INTEGER NOT NULL,
+                        `resolvedAt` INTEGER
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getInstance(context: android.content.Context): SyncDatabase =
             INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -91,7 +124,7 @@ abstract class SyncDatabase : RoomDatabase() {
                     SyncDatabase::class.java,
                     "drivesyncfix.db"
                 )
-                    .addMigrations(MIGRATION_4_5)
+                    .addMigrations(MIGRATION_4_5, MIGRATION_5_6)
                     .fallbackToDestructiveMigration(dropAllTables = false)
                     .build().also { INSTANCE = it }
             }

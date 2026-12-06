@@ -1,10 +1,12 @@
 package com.example.drivesyncfix
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -71,6 +73,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -87,6 +90,7 @@ import com.example.drivesyncfix.domain.TreeUriParser
 import com.example.drivesyncfix.ui.FolderDetailViewModel
 import com.example.drivesyncfix.ui.MainViewModel
 import com.example.drivesyncfix.ui.components.AddFolderSourceSheet
+import com.example.drivesyncfix.ui.components.ConflictResolutionDialog
 import com.example.drivesyncfix.ui.components.DeviceFolderBrowserDialog
 import com.example.drivesyncfix.ui.components.DriveDestinationDialog
 import com.example.drivesyncfix.ui.components.ManualPathDialog
@@ -107,14 +111,23 @@ import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInStatusCodes
 import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.common.api.CommonStatusCodes
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
 
 class MainActivity : ComponentActivity() {
+
+    private val _openConflictsTrigger = MutableStateFlow(false)
 
     @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+
+        if (intent?.getBooleanExtra(ConflictNotificationHelper.EXTRA_OPEN_CONFLICTS, false) == true) {
+            _openConflictsTrigger.value = true
+        }
 
         setContent {
             val windowSizeClass = calculateWindowSizeClass(this)
@@ -124,9 +137,19 @@ class MainActivity : ComponentActivity() {
             SyncDriveTheme(themeMode = settings.themeMode) {
                 SyncDriveAppRoot(
                     viewModel = mainViewModel,
-                    useNavRail = windowSizeClass.widthSizeClass != WindowWidthSizeClass.Compact
+                    useNavRail = windowSizeClass.widthSizeClass != WindowWidthSizeClass.Compact,
+                    openConflictsTrigger = _openConflictsTrigger.asStateFlow(),
+                    onConsumeOpenConflicts = { _openConflictsTrigger.value = false }
                 )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(ConflictNotificationHelper.EXTRA_OPEN_CONFLICTS, false)) {
+            _openConflictsTrigger.value = true
         }
     }
 }
@@ -143,7 +166,9 @@ private data class TopLevelTab(
 @Composable
 private fun SyncDriveAppRoot(
     viewModel: MainViewModel,
-    useNavRail: Boolean
+    useNavRail: Boolean,
+    openConflictsTrigger: StateFlow<Boolean>,
+    onConsumeOpenConflicts: () -> Unit
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -156,12 +181,16 @@ private fun SyncDriveAppRoot(
     val isBatteryUnrestricted by viewModel.isBatteryUnrestricted.collectAsStateWithLifecycle()
     val deviceStorage by viewModel.deviceStorage.collectAsStateWithLifecycle()
     val driveQuotaState by viewModel.driveQuotaState.collectAsStateWithLifecycle()
+    val driveBrowserState by viewModel.driveBrowserState.collectAsStateWithLifecycle()
     val syncState by viewModel.syncState.collectAsStateWithLifecycle()
     val pairs by viewModel.pairs.collectAsStateWithLifecycle()
     val filteredLogs by viewModel.filteredLogs.collectAsStateWithLifecycle()
     val logFilter by viewModel.logFilter.collectAsStateWithLifecycle()
+    val filterCounts by viewModel.logFilterCounts.collectAsStateWithLifecycle()
     val logSearchQuery by viewModel.logSearchQuery.collectAsStateWithLifecycle()
     val failedFileCount by viewModel.failedFileCount.collectAsStateWithLifecycle()
+    val pendingConflicts by viewModel.pendingConflicts.collectAsStateWithLifecycle()
+    val openConflictsRequested by openConflictsTrigger.collectAsStateWithLifecycle()
 
     // Modal & dialog states
     var showThemeDialog by remember { mutableStateOf(false) }
@@ -170,7 +199,9 @@ private fun SyncDriveAppRoot(
     var showManualPathDialog by remember { mutableStateOf(false) }
     var showSafRestrictedDialog by remember { mutableStateOf(false) }
     var showOAuthSetupDialog by remember { mutableStateOf(false) }
+    var showConflictResolutionDialog by remember { mutableStateOf(false) }
     var pendingDriveDestinationFolder by remember { mutableStateOf<File?>(null) }
+    var requestedNotificationPermThisSession by remember { mutableStateOf(false) }
 
     val appSigningSha1 = remember(context) { AuthManager.getAppSigningSha1(context) }
 
@@ -178,6 +209,42 @@ private fun SyncDriveAppRoot(
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         clipboard?.setPrimaryClip(ClipData.newPlainText(label, value))
         viewModel.emitMessage("Copied $label")
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (!granted) {
+            viewModel.emitMessage("Notification alerts disabled — conflict banners still appear in-app")
+        }
+    }
+
+    val ensureNotificationPermissionIfNeeded: () -> Unit = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !requestedNotificationPermThisSession) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                requestedNotificationPermThisSession = true
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    // Open Conflict Resolution Dialog when launched from Android notification
+    LaunchedEffect(openConflictsRequested) {
+        if (openConflictsRequested) {
+            showConflictResolutionDialog = true
+            onConsumeOpenConflicts()
+        }
+    }
+
+    // Auto-load Drive root folder contents whenever the Drive Destination Picker opens while signed in
+    LaunchedEffect(pendingDriveDestinationFolder, signedInEmail) {
+        if (pendingDriveDestinationFolder != null && signedInEmail != null) {
+            viewModel.openDriveBrowserRoot()
+        }
     }
 
     // Refresh account, storage permission, battery optimization, and device storage on resume
@@ -206,6 +273,7 @@ private fun SyncDriveAppRoot(
             .onSuccess {
                 viewModel.refreshSystemState()
                 viewModel.emitMessage("Connected to Google Drive")
+                ensureNotificationPermissionIfNeeded()
             }
             .onFailure { err ->
                 val apiException = err as? ApiException
@@ -322,7 +390,10 @@ private fun SyncDriveAppRoot(
                     },
                     actions = {
                         IconButton(
-                            onClick = { viewModel.triggerSyncNow() },
+                            onClick = {
+                                ensureNotificationPermissionIfNeeded()
+                                viewModel.triggerSyncNow()
+                            },
                             enabled = signedInEmail != null && !syncState.isSyncing,
                             modifier = Modifier.testTag("header_quick_sync_button")
                         ) {
@@ -416,6 +487,7 @@ private fun SyncDriveAppRoot(
                         driveQuotaState = driveQuotaState,
                         syncState = syncState,
                         failedFileCount = failedFileCount,
+                        pendingConflictsCount = pendingConflicts.size,
                         settings = settings,
                         onSignInClick = {
                             signInLauncher.launch(AuthManager.getSignInClient(context).signInIntent)
@@ -423,10 +495,17 @@ private fun SyncDriveAppRoot(
                         onSignOutConfirm = viewModel::signOut,
                         onGrantStorageClick = requestAllFilesAccess,
                         onRefreshStorageClick = viewModel::refreshStorageTelemetry,
-                        onSyncNowClick = { viewModel.triggerSyncNow() },
+                        onReviewConflictsClick = { showConflictResolutionDialog = true },
+                        onSyncNowClick = {
+                            ensureNotificationPermissionIfNeeded()
+                            viewModel.triggerSyncNow()
+                        },
                         onCancelSyncClick = viewModel::cancelSync,
                         onRetryFailedClick = viewModel::retryFailedFiles,
-                        onPeriodicToggle = viewModel::setPeriodicEnabled,
+                        onPeriodicToggle = { enabled ->
+                            if (enabled) ensureNotificationPermissionIfNeeded()
+                            viewModel.setPeriodicEnabled(enabled)
+                        },
                         onPeriodicIntervalChange = viewModel::setPeriodicInterval,
                         onPeriodicWifiOnlyChange = viewModel::setPeriodicWifiOnly,
                         onPeriodicChargingChange = viewModel::setPeriodicRequiresCharging,
@@ -450,6 +529,7 @@ private fun SyncDriveAppRoot(
                             )
                         },
                         onQuickSyncPair = { pair ->
+                            ensureNotificationPermissionIfNeeded()
                             viewModel.triggerSyncNow(targetPairId = pair.id)
                             navigateToTab(StatusRoute)
                         },
@@ -464,15 +544,22 @@ private fun SyncDriveAppRoot(
                     SyncLogsScreen(
                         logs = filteredLogs,
                         selectedFilter = logFilter,
+                        filterCounts = filterCounts,
                         searchQuery = logSearchQuery,
                         failedFileCount = failedFileCount,
+                        pendingConflicts = pendingConflicts,
                         isSyncing = syncState.isSyncing,
                         onFilterChange = viewModel::setLogFilter,
                         onSearchQueryChange = viewModel::setLogSearchQuery,
+                        onSyncAllClick = {
+                            ensureNotificationPermissionIfNeeded()
+                            viewModel.triggerSyncNow()
+                        },
                         onRetryFailedClick = {
                             viewModel.retryFailedFiles()
                             navigateToTab(StatusRoute)
                         },
+                        onReviewConflictsClick = { showConflictResolutionDialog = true },
                         onClearLogsConfirmed = viewModel::clearHistory
                     )
                 }
@@ -498,6 +585,7 @@ private fun SyncDriveAppRoot(
                             )
                         },
                         onQuickSyncClick = {
+                            ensureNotificationPermissionIfNeeded()
                             viewModel.triggerSyncNow(targetPairId = route.pairId)
                             navController.popBackStack()
                             navigateToTab(StatusRoute)
@@ -518,6 +606,7 @@ private fun SyncDriveAppRoot(
                         onBackClick = { navController.popBackStack() },
                         onThemeModeChange = viewModel::setThemeMode,
                         onDefaultSyncModeChange = viewModel::setDefaultSyncMode,
+                        onPauseOnConflictChange = viewModel::setPauseOnTwoWayConflict,
                         onParallelUploadsChange = viewModel::setParallelUploads,
                         onAddExcludedDir = viewModel::addCustomExcludedDir,
                         onRemoveExcludedDir = viewModel::removeCustomExcludedDir,
@@ -526,6 +615,7 @@ private fun SyncDriveAppRoot(
                         onResetCustomExclusions = viewModel::resetCustomExclusions,
                         onOpenBatterySettings = { openBatteryOptimizationSettings(context) },
                         onForceFullResyncConfirmed = {
+                            ensureNotificationPermissionIfNeeded()
                             viewModel.triggerSyncNow(forceSync = true)
                         },
                         onSignOutConfirmed = viewModel::signOut,
@@ -611,11 +701,41 @@ private fun SyncDriveAppRoot(
         DriveDestinationDialog(
             localFolder = localFolder,
             defaultSyncMode = settings.defaultSyncMode,
+            isSignedIn = signedInEmail != null,
+            driveBrowserState = driveBrowserState,
+            onNavigateIntoFolder = viewModel::navigateIntoDriveFolder,
+            onNavigateUp = viewModel::navigateDriveUp,
+            onBreadcrumbClick = viewModel::navigateDriveBreadcrumb,
+            onRetryLoad = viewModel::retryDriveFolderLoad,
+            onCreateDriveFolder = viewModel::createDriveFolder,
+            onSignInClick = {
+                signInLauncher.launch(AuthManager.getSignInClient(context).signInIntent)
+            },
             onDismiss = { pendingDriveDestinationFolder = null },
-            onConfirm = { folder, driveId, syncMode ->
+            onConfirm = { folder, driveId, driveName, syncMode ->
                 pendingDriveDestinationFolder = null
-                viewModel.addSyncPair(folder.path, driveId, syncMode)
+                ensureNotificationPermissionIfNeeded()
+                viewModel.addSyncPair(
+                    localPath = folder.path,
+                    driveFolderId = driveId,
+                    driveFolderName = driveName,
+                    syncMode = syncMode
+                )
             }
+        )
+    }
+
+    if (showConflictResolutionDialog) {
+        ConflictResolutionDialog(
+            pendingConflicts = pendingConflicts,
+            isSignedIn = signedInEmail != null,
+            onResolveConflict = { conflictId, choice ->
+                viewModel.resolveConflict(conflictId, choice)
+            },
+            onResolveAllDefault = {
+                viewModel.resolveAllConflictsWithDefault()
+            },
+            onDismiss = { showConflictResolutionDialog = false }
         )
     }
 

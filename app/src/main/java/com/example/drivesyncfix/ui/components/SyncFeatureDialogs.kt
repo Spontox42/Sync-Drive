@@ -282,6 +282,7 @@ fun SyncLogDetailDialog(
         "moved_to_drive" -> "Moved to Drive (Local Deleted)" to false
         "moved_to_local" -> "Moved to Device (Drive Trashed)" to false
         "skipped" -> "Already Up to Date" to false
+        "conflict" -> "Two-Way Conflict (Pending Review)" to false
         "failed" -> "Transfer Failed" to true
         else -> log.action.replaceFirstChar { it.uppercase() } to false
     }

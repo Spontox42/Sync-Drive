@@ -23,6 +23,7 @@ class SyncDatabaseTest {
     private lateinit var pairDao: SyncPairDao
     private lateinit var syncedFileDao: SyncedFileDao
     private lateinit var logDao: SyncLogDao
+    private lateinit var conflictDao: SyncConflictDao
 
     @Before
     fun setUp() {
@@ -33,6 +34,7 @@ class SyncDatabaseTest {
         pairDao = database.syncPairDao()
         syncedFileDao = database.syncedFileDao()
         logDao = database.syncLogDao()
+        conflictDao = database.syncConflictDao()
     }
 
     @After
@@ -237,5 +239,52 @@ class SyncDatabaseTest {
         assertEquals(1, logDao.getByAction("moved_to_drive").size)
         assertEquals(1, logDao.getByAction("moved_to_local").size)
         assertEquals(3, logDao.getRecent(10).size)
+    }
+
+    // ═══════ SyncConflictDao (Room v6) ═══════
+
+    @Test
+    fun `inserts updates and resolves pending two-way sync conflicts`() = runTest {
+        val conflictId = conflictDao.insert(
+            SyncConflict(
+                pairId = 1L,
+                pairName = "Documents",
+                fileName = "budget.xlsx",
+                relativePath = "2026/budget.xlsx",
+                localPath = "/storage/emulated/0/Documents/2026/budget.xlsx",
+                driveFileId = "drive_file_1",
+                driveFolderId = "drive_folder_1",
+                localSize = 2048L,
+                localModifiedMs = 10_000L,
+                remoteSize = 3072L,
+                remoteModifiedMs = 20_000L,
+                defaultChoice = "KEEP_REMOTE",
+                detectedAt = 25_000L
+            )
+        )
+
+        assertEquals(1, conflictDao.getPending().size)
+        assertEquals(1, conflictDao.observePendingCount().first())
+        val pending = conflictDao.findPendingByLocalPath("/storage/emulated/0/Documents/2026/budget.xlsx")
+        assertNotNull(pending)
+        assertEquals("KEEP_REMOTE", pending!!.defaultChoice)
+
+        conflictDao.updatePendingSnapshot(
+            id = conflictId,
+            localSize = 4096L,
+            localModifiedMs = 30_000L,
+            remoteSize = 3072L,
+            remoteModifiedMs = 20_000L,
+            driveFileId = "drive_file_1",
+            defaultChoice = "KEEP_LOCAL",
+            detectedAt = 35_000L
+        )
+        assertEquals("KEEP_LOCAL", conflictDao.findById(conflictId)?.defaultChoice)
+
+        conflictDao.markResolved(conflictId, "KEEP_BOTH", 40_000L)
+        assertEquals(0, conflictDao.getPending().size)
+        assertEquals(0, conflictDao.observePendingCount().first())
+        assertEquals("RESOLVED", conflictDao.findById(conflictId)?.status)
+        assertEquals("KEEP_BOTH", conflictDao.findById(conflictId)?.resolvedChoice)
     }
 }

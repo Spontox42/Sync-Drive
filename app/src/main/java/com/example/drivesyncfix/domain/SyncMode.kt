@@ -77,6 +77,78 @@ enum class SyncActionDecision {
 }
 
 /**
+ * Manual override options for Two-Way Sync conflicts.
+ */
+enum class ConflictResolutionChoice(
+    val label: String,
+    val description: String
+) {
+    KEEP_NEWER_DEFAULT(
+        label = "Keep Newer (Default)",
+        description = "Apply the newest-modified-wins default rule."
+    ),
+    KEEP_LOCAL(
+        label = "Keep Device Copy",
+        description = "Upload device file to overwrite the Google Drive copy."
+    ),
+    KEEP_REMOTE(
+        label = "Keep Drive Copy",
+        description = "Download Google Drive file to overwrite the device copy."
+    ),
+    KEEP_BOTH(
+        label = "Keep Both Files",
+        description = "Preserve both versions by saving the Drive copy with a conflict suffix."
+    );
+
+    companion object {
+        fun fromStorageValue(raw: String?): ConflictResolutionChoice {
+            return entries.firstOrNull { it.name.equals(raw, ignoreCase = true) }
+                ?: KEEP_NEWER_DEFAULT
+        }
+    }
+}
+
+/**
+ * Pure helper for detecting Two-Way Sync conflicts and computing the newest-wins default choice.
+ */
+object SyncConflictEvaluator {
+
+    fun isTwoWayConflict(
+        local: LocalFileSnapshot?,
+        remote: RemoteFileSnapshot?
+    ): Boolean {
+        if (local == null || remote == null) return false
+        return !SyncConflictResolver.isSameFile(local, remote)
+    }
+
+    fun recommendedDefaultChoice(
+        local: LocalFileSnapshot,
+        remote: RemoteFileSnapshot
+    ): ConflictResolutionChoice {
+        return when {
+            local.lastModifiedMs > remote.modifiedTimeMs + SyncConflictResolver.TIMESTAMP_TOLERANCE_MS ->
+                ConflictResolutionChoice.KEEP_LOCAL
+            remote.modifiedTimeMs > local.lastModifiedMs + SyncConflictResolver.TIMESTAMP_TOLERANCE_MS ->
+                ConflictResolutionChoice.KEEP_REMOTE
+            local.lastModifiedMs >= remote.modifiedTimeMs ->
+                ConflictResolutionChoice.KEEP_LOCAL
+            else -> ConflictResolutionChoice.KEEP_REMOTE
+        }
+    }
+
+    fun conflictCopyFileName(originalName: String, suffixTag: String = "conflict"): String {
+        val dotIdx = originalName.lastIndexOf('.')
+        return if (dotIdx > 0 && dotIdx < originalName.length - 1) {
+            val base = originalName.substring(0, dotIdx)
+            val ext = originalName.substring(dotIdx)
+            "$base ($suffixTag)$ext"
+        } else {
+            "$originalName ($suffixTag)"
+        }
+    }
+}
+
+/**
  * Pure conflict & direction decision engine for all 5 [SyncMode] variants.
  * Uses a 2-second timestamp tolerance window to handle filesystem/Drive timestamp rounding.
  */
@@ -128,21 +200,9 @@ object SyncConflictResolver {
                     } else if (isSameFile(local, remote)) {
                         SyncActionDecision.SKIP
                     } else {
-                        // Newest modified file wins
-                        when {
-                            local.lastModifiedMs > remote.modifiedTimeMs + TIMESTAMP_TOLERANCE_MS ->
-                                SyncActionDecision.UPLOAD_UPDATE
-                            remote.modifiedTimeMs > local.lastModifiedMs + TIMESTAMP_TOLERANCE_MS ->
-                                SyncActionDecision.DOWNLOAD_UPDATE
-                            local.size != remote.size -> {
-                                // Tie within tolerance window: prefer whichever timestamp is >=
-                                if (local.lastModifiedMs >= remote.modifiedTimeMs) {
-                                    SyncActionDecision.UPLOAD_UPDATE
-                                } else {
-                                    SyncActionDecision.DOWNLOAD_UPDATE
-                                }
-                            }
-                            else -> SyncActionDecision.SKIP
+                        when (SyncConflictEvaluator.recommendedDefaultChoice(local, remote)) {
+                            ConflictResolutionChoice.KEEP_REMOTE -> SyncActionDecision.DOWNLOAD_UPDATE
+                            else -> SyncActionDecision.UPLOAD_UPDATE
                         }
                     }
                 }
@@ -167,7 +227,7 @@ object SyncConflictResolver {
         }
     }
 
-    private fun isSameFile(local: LocalFileSnapshot, remote: RemoteFileSnapshot): Boolean {
+    internal fun isSameFile(local: LocalFileSnapshot, remote: RemoteFileSnapshot): Boolean {
         if (local.size != remote.size) return false
         if (remote.modifiedTimeMs <= 0L || local.lastModifiedMs <= 0L) return true
         return kotlin.math.abs(local.lastModifiedMs - remote.modifiedTimeMs) <= TIMESTAMP_TOLERANCE_MS

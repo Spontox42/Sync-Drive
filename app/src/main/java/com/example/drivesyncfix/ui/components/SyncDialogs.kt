@@ -345,70 +345,353 @@ fun ManualPathDialog(
 fun DriveDestinationDialog(
     localFolder: File,
     defaultSyncMode: com.example.drivesyncfix.domain.SyncMode = com.example.drivesyncfix.domain.SyncMode.TWO_WAY,
+    isSignedIn: Boolean,
+    driveBrowserState: com.example.drivesyncfix.ui.DriveBrowserUiState,
+    onNavigateIntoFolder: (com.example.drivesyncfix.DriveFolderItem) -> Unit,
+    onNavigateUp: () -> Unit,
+    onBreadcrumbClick: (Int) -> Unit,
+    onRetryLoad: () -> Unit,
+    onCreateDriveFolder: (String) -> Unit,
+    onSignInClick: () -> Unit,
     onDismiss: () -> Unit,
-    onConfirm: (localFolder: File, driveFolderId: String, syncMode: com.example.drivesyncfix.domain.SyncMode) -> Unit
+    onConfirm: (
+        localFolder: File,
+        driveFolderId: String,
+        driveFolderName: String,
+        syncMode: com.example.drivesyncfix.domain.SyncMode
+    ) -> Unit
 ) {
+    var useManualUrlFallback by remember { mutableStateOf(false) }
     var rawInput by remember { mutableStateOf("") }
     var validationError by remember { mutableStateOf<String?>(null) }
     var selectedMode by remember(defaultSyncMode) { mutableStateOf(defaultSyncMode) }
     var showModePicker by remember { mutableStateOf(false) }
+    var showCreateFolderDialog by remember { mutableStateOf(false) }
     val extractedId = remember(rawInput) { DriveLinkParser.extractDriveFolderId(rawInput) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
             Text(
-                text = "Sync \"${localFolder.name}\" with Drive",
+                text = "Destination for \"${localFolder.name}\"",
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    text = "Paste your Google Drive folder URL or raw folder ID below, then choose how files should sync.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                OutlinedTextField(
-                    value = rawInput,
-                    onValueChange = {
-                        rawInput = it
-                        validationError = null
-                    },
-                    singleLine = true,
-                    label = { Text("Drive folder link or ID") },
-                    placeholder = { Text("https://drive.google.com/drive/folders/…") },
-                    isError = validationError != null,
-                    supportingText = validationError?.let { msg -> { Text(msg) } },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("drive_folder_input")
-                )
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = if (useManualUrlFallback) {
+                            "Paste a Drive folder URL or ID:"
+                        } else {
+                            "Browse and select a Google Drive folder:"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = {
+                            useManualUrlFallback = !useManualUrlFallback
+                            validationError = null
+                        },
+                        modifier = Modifier.testTag("drive_toggle_manual_url")
+                    ) {
+                        Text(
+                            text = if (useManualUrlFallback) "Browse Drive" else "Paste URL/ID",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                }
 
-                if (extractedId.isNotEmpty()) {
+                if (useManualUrlFallback) {
+                    OutlinedTextField(
+                        value = rawInput,
+                        onValueChange = {
+                            rawInput = it
+                            validationError = null
+                        },
+                        singleLine = true,
+                        label = { Text("Drive folder link or ID") },
+                        placeholder = { Text("https://drive.google.com/drive/folders/…") },
+                        isError = validationError != null,
+                        supportingText = validationError?.let { msg -> { Text(msg) } },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("drive_folder_input")
+                    )
+
+                    if (extractedId.isNotEmpty()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
+                            shape = MaterialTheme.shapes.small,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                            ) {
+                                Text(
+                                    text = "Detected Folder ID",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                                Text(
+                                    text = extractedId,
+                                    style = MonoPathStyle,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                } else if (!isSignedIn) {
                     Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
                         shape = MaterialTheme.shapes.small,
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                     ) {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 8.dp)
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             Text(
-                                text = "Detected Folder ID",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                                text = "Sign in with Google to browse your Drive folders interactively.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            Text(
-                                text = extractedId,
-                                style = MonoPathStyle,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                            Button(
+                                onClick = onSignInClick,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("drive_picker_sign_in_button")
+                            ) {
+                                Text("Sign In with Google")
+                            }
+                        }
+                    }
+                } else {
+                    // Selected Drive destination summary banner
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                        shape = MaterialTheme.shapes.small,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("drive_selected_folder_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.FolderOpen,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
                             )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Destination Folder",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    text = driveBrowserState.breadcrumbPath,
+                                    style = MonoPathStyle,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            TextButton(
+                                onClick = { showCreateFolderDialog = true },
+                                enabled = !driveBrowserState.isCreatingFolder,
+                                modifier = Modifier.testTag("drive_new_folder_button")
+                            ) {
+                                Text("+ New", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+
+                    // Clickable breadcrumb bar
+                    if (driveBrowserState.breadcrumbs.size > 1) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            driveBrowserState.breadcrumbs.forEachIndexed { index, crumb ->
+                                if (index > 0) {
+                                    Text(
+                                        text = "›",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Text(
+                                    text = crumb.name,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (index == driveBrowserState.breadcrumbs.lastIndex) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier
+                                        .clickable { onBreadcrumbClick(index) }
+                                        .padding(vertical = 4.dp, horizontal = 2.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    // Interactive subfolder list
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface,
+                        shape = MaterialTheme.shapes.small,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        when {
+                            driveBrowserState.isLoading || driveBrowserState.isCreatingFolder -> {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(20.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    androidx.compose.material3.CircularProgressIndicator(
+                                        modifier = Modifier.size(20.dp),
+                                        strokeWidth = 2.5.dp
+                                    )
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text(
+                                        text = if (driveBrowserState.isCreatingFolder) {
+                                            "Creating folder…"
+                                        } else {
+                                            "Loading Drive folders…"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+
+                            driveBrowserState.errorMessage != null -> {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = driveBrowserState.errorMessage,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                    TextButton(
+                                        onClick = onRetryLoad,
+                                        modifier = Modifier.testTag("drive_browser_retry_button")
+                                    ) {
+                                        Text("Retry")
+                                    }
+                                }
+                            }
+
+                            else -> {
+                                LazyColumn(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 120.dp, max = 210.dp)
+                                        .testTag("drive_folder_browser_list")
+                                ) {
+                                    if (driveBrowserState.canGoUp) {
+                                        item(key = "drive_go_up") {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clickable(onClick = onNavigateUp)
+                                                    .padding(horizontal = 12.dp, vertical = 12.dp)
+                                                    .testTag("drive_browser_go_up"),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                                    contentDescription = "Parent Drive folder",
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(10.dp))
+                                                Text(
+                                                    text = ".. (Go up)",
+                                                    style = MaterialTheme.typography.bodyMedium
+                                                )
+                                            }
+                                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                        }
+                                    }
+
+                                    if (driveBrowserState.subfolders.isEmpty()) {
+                                        item(key = "drive_empty") {
+                                            Text(
+                                                text = "No subfolders inside \"${driveBrowserState.currentFolder.name}\". Tap the confirm button below to select this folder, or tap + New.",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.padding(14.dp)
+                                            )
+                                        }
+                                    } else {
+                                        items(driveBrowserState.subfolders, key = { it.id }) { folder ->
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clickable { onNavigateIntoFolder(folder) }
+                                                    .padding(horizontal = 12.dp, vertical = 12.dp)
+                                                    .testTag("drive_folder_row_${folder.id}"),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Folder,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(20.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(10.dp))
+                                                Text(
+                                                    text = folder.name,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                            }
+                                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -454,17 +737,34 @@ fun DriveDestinationDialog(
             }
         },
         confirmButton = {
-            Button(
-                onClick = {
-                    if (!DriveLinkParser.isValidDriveFolderId(extractedId)) {
-                        validationError = "Please enter a valid Drive folder link or ID"
-                    } else {
-                        onConfirm(localFolder, extractedId, selectedMode)
-                    }
-                },
-                modifier = Modifier.testTag("drive_destination_add_button")
-            ) {
-                Text("Add Pair")
+            if (useManualUrlFallback) {
+                Button(
+                    onClick = {
+                        if (!DriveLinkParser.isValidDriveFolderId(extractedId)) {
+                            validationError = "Please enter a valid Drive folder link or ID"
+                        } else {
+                            onConfirm(localFolder, extractedId, extractedId, selectedMode)
+                        }
+                    },
+                    modifier = Modifier.testTag("drive_destination_add_button")
+                ) {
+                    Text("Add Pair")
+                }
+            } else {
+                Button(
+                    onClick = {
+                        val selected = driveBrowserState.currentFolder
+                        onConfirm(localFolder, selected.id, selected.name, selectedMode)
+                    },
+                    enabled = isSignedIn && !driveBrowserState.isLoading && !driveBrowserState.isCreatingFolder,
+                    modifier = Modifier.testTag("drive_destination_add_button")
+                ) {
+                    Text(
+                        text = "Select \"${driveBrowserState.currentFolder.name}\"",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         },
         dismissButton = {
@@ -482,6 +782,75 @@ fun DriveDestinationDialog(
             onSelectMode = { selectedMode = it }
         )
     }
+
+    if (showCreateFolderDialog) {
+        CreateDriveFolderDialog(
+            parentName = driveBrowserState.currentFolder.name,
+            onDismiss = { showCreateFolderDialog = false },
+            onCreate = { folderName ->
+                showCreateFolderDialog = false
+                onCreateDriveFolder(folderName)
+            }
+        )
+    }
+}
+
+@Composable
+private fun CreateDriveFolderDialog(
+    parentName: String,
+    onDismiss: () -> Unit,
+    onCreate: (String) -> Unit
+) {
+    var folderName by remember { mutableStateOf("") }
+    var nameError by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("New Drive Folder") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Create a subfolder inside \"$parentName\":",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = folderName,
+                    onValueChange = {
+                        folderName = it
+                        nameError = null
+                    },
+                    singleLine = true,
+                    label = { Text("Folder name") },
+                    isError = nameError != null,
+                    supportingText = nameError?.let { msg -> { Text(msg) } },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("create_drive_folder_input")
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val trimmed = folderName.trim()
+                    if (trimmed.isEmpty()) {
+                        nameError = "Folder name cannot be blank"
+                    } else {
+                        onCreate(trimmed)
+                    }
+                },
+                modifier = Modifier.testTag("create_drive_folder_confirm")
+            ) {
+                Text("Create")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
 }
 
 @Composable

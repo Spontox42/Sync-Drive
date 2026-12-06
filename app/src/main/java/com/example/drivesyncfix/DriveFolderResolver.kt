@@ -261,6 +261,60 @@ class DriveFolderResolver(
         folderContentsCache[folderId] = contents
     }
 
+    /**
+     * Lists direct child folders under [parentId] ("root" for My Drive) sorted alphabetically
+     * for the interactive destination folder picker.
+     */
+    fun listChildFolders(parentId: String = "root"): List<DriveFolderItem> {
+        val drive = driveService
+        val folders = mutableListOf<DriveFolderItem>()
+        var pageToken: String? = null
+
+        do {
+            val result = drive.files().list()
+                .setQ("'$parentId' in parents and mimeType = '$FOLDER_MIME_TYPE' and trashed = false")
+                .setFields("nextPageToken, files(id, name)")
+                .setOrderBy("name")
+                .setPageSize(PAGE_SIZE)
+                .apply { if (pageToken != null) this.pageToken = pageToken }
+                .execute()
+
+            for (folder in result.files ?: emptyList()) {
+                val id = folder.id ?: continue
+                val name = folder.name ?: continue
+                folders.add(DriveFolderItem(id = id, name = name))
+            }
+            pageToken = result.nextPageToken
+        } while (pageToken != null)
+
+        return folders.sortedBy { it.name.lowercase() }
+    }
+
+    /**
+     * Creates a subfolder inside [parentId] on Google Drive and returns its metadata.
+     */
+    fun createChildFolder(parentId: String, name: String): DriveFolderItem {
+        val trimmed = name.trim()
+        require(trimmed.isNotEmpty()) { "Folder name cannot be blank" }
+        val existingId = findChildFolder(parentId, trimmed)
+        val folderId = existingId ?: createFolder(parentId, trimmed)
+        return DriveFolderItem(id = folderId, name = trimmed)
+    }
+
+    /**
+     * Fetches a human-readable Drive folder name for display (returns "My Drive" for "root").
+     */
+    fun getFolderDisplayName(folderId: String): String {
+        if (folderId == "root") return "My Drive"
+        return runCatching {
+            driveService.files().get(folderId)
+                .setFields("id, name")
+                .execute()
+                .name
+                ?.takeIf { it.isNotBlank() }
+        }.getOrNull() ?: folderId
+    }
+
     private fun findChildFolder(parentId: String, name: String): String? {
         val drive = driveService
         val safeName = name.replace("'", "\\'")
@@ -288,3 +342,8 @@ class DriveFolderResolver(
         return folder.id
     }
 }
+
+data class DriveFolderItem(
+    val id: String,
+    val name: String
+)

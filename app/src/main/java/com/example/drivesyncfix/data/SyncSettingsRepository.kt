@@ -17,6 +17,7 @@ enum class ThemeMode(val label: String) {
 data class SyncSettings(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val defaultSyncMode: SyncMode = SyncMode.TWO_WAY,
+    val pauseOnTwoWayConflict: Boolean = true,
     val periodicEnabled: Boolean = false,
     val periodicIntervalHours: Int = 24,
     val periodicWifiOnly: Boolean = false,
@@ -35,7 +36,7 @@ data class SyncSettings(
 
 /**
  * Persists and observes all SyncDrive user preferences (theme, periodic sync constraints,
- * concurrency level, and custom FileScanner exclusion rules).
+ * concurrency level, conflict handling, and custom FileScanner exclusion rules).
  */
 class SyncSettingsRepository(context: Context) {
 
@@ -64,6 +65,11 @@ class SyncSettingsRepository(context: Context) {
     fun setDefaultSyncMode(mode: SyncMode) {
         prefs.edit().putString(KEY_DEFAULT_SYNC_MODE, mode.name).apply()
         updateState { it.copy(defaultSyncMode = mode) }
+    }
+
+    fun setPauseOnTwoWayConflict(pause: Boolean) {
+        prefs.edit().putBoolean(KEY_PAUSE_ON_CONFLICT, pause).apply()
+        updateState { it.copy(pauseOnTwoWayConflict = pause) }
     }
 
     fun setPeriodicEnabled(enabled: Boolean) {
@@ -153,6 +159,8 @@ class SyncSettingsRepository(context: Context) {
         val defaultModeName = prefs.getString(KEY_DEFAULT_SYNC_MODE, SyncMode.TWO_WAY.name)
         val defaultSyncMode = SyncMode.entries.firstOrNull { it.name == defaultModeName } ?: SyncMode.TWO_WAY
 
+        val pauseOnConflict = prefs.getBoolean(KEY_PAUSE_ON_CONFLICT, true)
+
         val periodicEnabled = if (prefs.contains(KEY_PERIODIC_ENABLED)) {
             prefs.getBoolean(KEY_PERIODIC_ENABLED, false)
         } else {
@@ -184,6 +192,7 @@ class SyncSettingsRepository(context: Context) {
         return SyncSettings(
             themeMode = themeMode,
             defaultSyncMode = defaultSyncMode,
+            pauseOnTwoWayConflict = pauseOnConflict,
             periodicEnabled = periodicEnabled,
             periodicIntervalHours = periodicInterval,
             periodicWifiOnly = periodicWifiOnly,
@@ -201,6 +210,7 @@ class SyncSettingsRepository(context: Context) {
 
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_DEFAULT_SYNC_MODE = "default_sync_mode"
+        private const val KEY_PAUSE_ON_CONFLICT = "pause_on_two_way_conflict"
         private const val KEY_PERIODIC_ENABLED = "periodic_enabled"
         private const val KEY_PERIODIC_INTERVAL = "periodic_interval_hours"
         private const val KEY_PERIODIC_WIFI_ONLY = "periodic_wifi_only"

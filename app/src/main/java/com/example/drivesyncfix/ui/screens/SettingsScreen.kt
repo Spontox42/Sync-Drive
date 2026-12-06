@@ -55,6 +55,7 @@ import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -95,6 +96,7 @@ fun SettingsScreen(
     onBackClick: () -> Unit,
     onThemeModeChange: (ThemeMode) -> Unit,
     onDefaultSyncModeChange: (SyncMode) -> Unit,
+    onPauseOnConflictChange: (Boolean) -> Unit,
     onParallelUploadsChange: (Int) -> Unit,
     onAddExcludedDir: (String) -> Unit,
     onRemoveExcludedDir: (String) -> Unit,
@@ -246,6 +248,34 @@ fun SettingsScreen(
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Notify & Review Two-Way Conflicts",
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = "Alert when both copies change so you can accept Newest-Wins or manually override.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Switch(
+                            checked = settings.pauseOnTwoWayConflict,
+                            onCheckedChange = onPauseOnConflictChange,
+                            modifier = Modifier.testTag("settings_pause_on_conflict_switch")
+                        )
                     }
                 }
             }

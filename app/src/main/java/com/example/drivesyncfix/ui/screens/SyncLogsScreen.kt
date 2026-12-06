@@ -33,9 +33,13 @@ import androidx.compose.material.icons.rounded.MoveToInbox
 import androidx.compose.material.icons.rounded.ReceiptLong
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -60,10 +64,13 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.drivesyncfix.R
+import com.example.drivesyncfix.SyncConflict
 import com.example.drivesyncfix.SyncLog
 import com.example.drivesyncfix.domain.FormatUtils
 import com.example.drivesyncfix.ui.SyncLogFilter
+import com.example.drivesyncfix.ui.SyncLogFilterCounts
 import com.example.drivesyncfix.ui.components.ConfirmActionDialog
+import com.example.drivesyncfix.ui.components.PendingConflictsBanner
 import com.example.drivesyncfix.ui.components.SyncLogDetailDialog
 import com.example.drivesyncfix.ui.theme.LocalTelemetryColors
 import com.example.drivesyncfix.ui.theme.MonoMetricStyle
@@ -72,12 +79,16 @@ import com.example.drivesyncfix.ui.theme.MonoMetricStyle
 fun SyncLogsScreen(
     logs: List<SyncLog>,
     selectedFilter: SyncLogFilter,
+    filterCounts: SyncLogFilterCounts,
     searchQuery: String,
     failedFileCount: Int,
+    pendingConflicts: List<SyncConflict>,
     isSyncing: Boolean,
     onFilterChange: (SyncLogFilter) -> Unit,
     onSearchQueryChange: (String) -> Unit,
+    onSyncAllClick: () -> Unit,
     onRetryFailedClick: () -> Unit,
+    onReviewConflictsClick: () -> Unit,
     onClearLogsConfirmed: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -85,163 +96,233 @@ fun SyncLogsScreen(
     var selectedLog by remember { mutableStateOf<SyncLog?>(null) }
     val telemetry = LocalTelemetryColors.current
 
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .padding(horizontal = 16.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        // Live Search Bar
-        OutlinedTextField(
-            value = searchQuery,
-            onValueChange = onSearchQueryChange,
-            singleLine = true,
-            placeholder = { Text(stringResource(R.string.search_history_placeholder)) },
-            leadingIcon = {
-                Icon(imageVector = Icons.Rounded.Search, contentDescription = null)
-            },
-            trailingIcon = {
-                if (searchQuery.isNotEmpty()) {
-                    IconButton(
-                        onClick = { onSearchQueryChange("") },
-                        modifier = Modifier.testTag("sync_logs_search_clear")
+    Box(modifier = modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            // Live Search Bar
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = onSearchQueryChange,
+                singleLine = true,
+                placeholder = { Text(stringResource(R.string.search_history_placeholder)) },
+                leadingIcon = {
+                    Icon(imageVector = Icons.Rounded.Search, contentDescription = null)
+                },
+                trailingIcon = {
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(
+                            onClick = { onSearchQueryChange("") },
+                            modifier = Modifier.testTag("sync_logs_search_clear")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Clear,
+                                contentDescription = "Clear search"
+                            )
+                        }
+                    }
+                },
+                shape = CircleShape,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 640.dp)
+                    .padding(top = 12.dp)
+                    .testTag("sync_logs_search_input")
+            )
+
+            // Filtering Chip Group (All, Success, Errors)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 640.dp)
+                    .horizontalScroll(rememberScrollState())
+                    .padding(top = 10.dp, bottom = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                SyncLogFilter.entries.forEach { filter ->
+                    val count = when (filter) {
+                        SyncLogFilter.ALL -> filterCounts.all
+                        SyncLogFilter.SUCCESS -> filterCounts.success
+                        SyncLogFilter.ERRORS -> filterCounts.errors
+                    }
+                    val icon = when (filter) {
+                        SyncLogFilter.ALL -> Icons.Rounded.ReceiptLong
+                        SyncLogFilter.SUCCESS -> Icons.Rounded.CheckCircle
+                        SyncLogFilter.ERRORS -> Icons.Rounded.ErrorOutline
+                    }
+                    FilterChip(
+                        selected = filter == selectedFilter,
+                        onClick = { onFilterChange(filter) },
+                        label = { Text("${filter.label} ($count)") },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = icon,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        modifier = Modifier.testTag("sync_logs_filter_${filter.name.lowercase()}")
+                    )
+                }
+            }
+
+            // Secondary Actions Row (Retry Failed & Clear Logs) kept above the list so bottom FAB has full clearance
+            AnimatedVisibility(visible = (failedFileCount > 0 && !isSyncing) || logs.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 640.dp)
+                        .padding(bottom = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (failedFileCount > 0 && !isSyncing) {
+                        OutlinedButton(
+                            onClick = onRetryFailedClick,
+                            border = BorderStroke(1.dp, telemetry.failed),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = telemetry.failed),
+                            shape = CircleShape,
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("retry_failed_logs_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Retry Failed ($failedFileCount)")
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.weight(1f))
+
+                    if (logs.isNotEmpty()) {
+                        TextButton(
+                            onClick = { showClearConfirm = true },
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("clear_sync_logs_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteSweep,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Clear Logs")
+                        }
+                    }
+                }
+            }
+
+            AnimatedVisibility(visible = pendingConflicts.isNotEmpty()) {
+                PendingConflictsBanner(
+                    conflictCount = pendingConflicts.size,
+                    onReviewClick = onReviewConflictsClick,
+                    modifier = Modifier
+                        .widthIn(max = 640.dp)
+                        .padding(bottom = 10.dp)
+                )
+            }
+
+            if (logs.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .widthIn(max = 640.dp)
+                        .padding(bottom = 84.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(24.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Clear,
-                            contentDescription = "Clear search"
+                            imageVector = Icons.Rounded.ReceiptLong,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(44.dp)
+                        )
+                        Text(
+                            text = if (searchQuery.isNotBlank() || selectedFilter != SyncLogFilter.ALL) {
+                                "No Matching Sync Logs"
+                            } else {
+                                "No Sync Logs Yet"
+                            },
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        Text(
+                            text = if (searchQuery.isNotBlank() || selectedFilter != SyncLogFilter.ALL) {
+                                "Try clearing the search query or switching between All, Success, and Errors."
+                            } else {
+                                "Tap Sync All below to run a manual sync across all configured folder pairs."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
                         )
                     }
                 }
-            },
-            shape = CircleShape,
-            modifier = Modifier
-                .fillMaxWidth()
-                .widthIn(max = 640.dp)
-                .padding(top = 12.dp)
-                .testTag("sync_logs_search_input")
-        )
-
-        // Filter Chips (All, Uploaded, Downloaded, Moved, Up to date, Failed)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .widthIn(max = 640.dp)
-                .horizontalScroll(rememberScrollState())
-                .padding(vertical = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            SyncLogFilter.entries.forEach { filter ->
-                FilterChip(
-                    selected = filter == selectedFilter,
-                    onClick = { onFilterChange(filter) },
-                    label = { Text(filter.label) },
-                    modifier = Modifier.testTag("sync_logs_filter_${filter.name.lowercase()}")
-                )
-            }
-        }
-
-        if (logs.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .widthIn(max = 640.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.padding(24.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.ReceiptLong,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(44.dp)
-                    )
-                    Text(
-                        text = if (searchQuery.isNotBlank() || selectedFilter != SyncLogFilter.ALL) {
-                            "No Matching Sync Logs"
-                        } else {
-                            "No Sync Logs Yet"
-                        },
-                        style = MaterialTheme.typography.titleMedium
-                    )
-                    Text(
-                        text = if (searchQuery.isNotBlank() || selectedFilter != SyncLogFilter.ALL) {
-                            "Try clearing the search query or selecting a different status filter."
-                        } else {
-                            "Run a sync to inspect recent uploads, downloads, moved files, timestamps, and errors here."
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center
-                    )
-                }
-            }
-        } else {
-            LazyColumn(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .widthIn(max = 640.dp)
-                    .testTag("sync_logs_list"),
-                contentPadding = PaddingValues(bottom = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                items(logs, key = { it.id }) { log ->
-                    SyncLogRowCard(
-                        log = log,
-                        onClick = { selectedLog = log }
-                    )
-                }
-            }
-        }
-
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .widthIn(max = 640.dp)
-                .padding(vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            AnimatedVisibility(visible = failedFileCount > 0 && !isSyncing) {
-                OutlinedButton(
-                    onClick = onRetryFailedClick,
-                    border = BorderStroke(1.dp, telemetry.failed),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = telemetry.failed),
-                    shape = CircleShape,
+            } else {
+                LazyColumn(
                     modifier = Modifier
+                        .weight(1f)
                         .fillMaxWidth()
-                        .height(48.dp)
-                        .testTag("retry_failed_logs_button")
+                        .widthIn(max = 640.dp)
+                        .testTag("sync_logs_list"),
+                    contentPadding = PaddingValues(bottom = 92.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Refresh,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Retry Failed Files ($failedFileCount)")
+                    items(logs, key = { it.id }) { log ->
+                        SyncLogRowCard(
+                            log = log,
+                            onClick = {
+                                if (log.action == "conflict" && pendingConflicts.isNotEmpty()) {
+                                    onReviewConflictsClick()
+                                } else {
+                                    selectedLog = log
+                                }
+                            }
+                        )
+                    }
                 }
             }
-
-            TextButton(
-                onClick = { showClearConfirm = true },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp)
-                    .testTag("clear_sync_logs_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.DeleteSweep,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("Clear Sync Logs")
-            }
         }
+
+        ExtendedFloatingActionButton(
+            onClick = { if (!isSyncing) onSyncAllClick() },
+            icon = {
+                if (isSyncing) {
+                    CircularProgressIndicator(
+                        color = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Sync,
+                        contentDescription = "Sync all folder pairs"
+                    )
+                }
+            },
+            text = {
+                Text(if (isSyncing) "Syncing…" else "Sync All")
+            },
+            expanded = true,
+            containerColor = MaterialTheme.colorScheme.primary,
+            contentColor = MaterialTheme.colorScheme.onPrimary,
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(16.dp)
+                .testTag("sync_all_logs_fab")
+        )
     }
 
     selectedLog?.let { log ->
@@ -320,6 +401,14 @@ private fun SyncLogRowCard(
             summary = "Up to date • $sizeLabel",
             statusDescription = "Up to date"
         )
+        "conflict" -> LogVisualStyle(
+            icon = Icons.Rounded.WarningAmber,
+            statusBadgeIcon = Icons.Rounded.WarningAmber,
+            tint = telemetry.skipped,
+            container = telemetry.skippedContainer,
+            summary = log.errorMessage ?: "Two-Way conflict • Tap to review",
+            statusDescription = "Conflict pending review"
+        )
         "failed" -> LogVisualStyle(
             icon = Icons.Rounded.ErrorOutline,
             statusBadgeIcon = Icons.Rounded.ErrorOutline,
@@ -347,7 +436,11 @@ private fun SyncLogRowCard(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         border = BorderStroke(
             width = 1.dp,
-            color = if (log.action == "failed") telemetry.failed.copy(alpha = 0.45f) else MaterialTheme.colorScheme.outlineVariant
+            color = when (log.action) {
+                "failed" -> telemetry.failed.copy(alpha = 0.45f)
+                "conflict" -> telemetry.warningBorder
+                else -> MaterialTheme.colorScheme.outlineVariant
+            }
         )
     ) {
         Row(
@@ -384,7 +477,7 @@ private fun SyncLogRowCard(
                 Text(
                     text = style.summary,
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (log.action == "failed") style.tint else MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (log.action == "failed" || log.action == "conflict") style.tint else MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -414,7 +507,11 @@ private fun SyncLogRowCard(
                 Icon(
                     imageVector = style.statusBadgeIcon,
                     contentDescription = style.statusDescription,
-                    tint = if (log.action == "failed") telemetry.failed else telemetry.uploaded,
+                    tint = when (log.action) {
+                        "failed" -> telemetry.failed
+                        "conflict" -> telemetry.skipped
+                        else -> telemetry.uploaded
+                    },
                     modifier = Modifier.size(15.dp)
                 )
             }

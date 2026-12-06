@@ -17,14 +17,18 @@ import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.workDataOf
 import com.example.drivesyncfix.AuthManager
+import com.example.drivesyncfix.ConflictResolutionWorker
+import com.example.drivesyncfix.DriveFolderItem
+import com.example.drivesyncfix.DriveFolderResolver
 import com.example.drivesyncfix.DriveUploadManager
+import com.example.drivesyncfix.SyncConflict
 import com.example.drivesyncfix.SyncDriveApp
 import com.example.drivesyncfix.SyncLog
 import com.example.drivesyncfix.SyncPair
 import com.example.drivesyncfix.SyncWorker
 import com.example.drivesyncfix.data.SyncSettings
 import com.example.drivesyncfix.data.ThemeMode
-import com.example.drivesyncfix.domain.ActiveTransferSlot
+import com.example.drivesyncfix.domain.ConflictResolutionChoice
 import com.example.drivesyncfix.domain.DeviceStorageProvider
 import com.example.drivesyncfix.domain.DriveQuotaState
 import com.example.drivesyncfix.domain.FormatUtils
@@ -40,66 +44,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.TimeUnit
-
-enum class SyncLogFilter(val label: String) {
-    ALL("All Logs"),
-    UPLOADED("Uploaded"),
-    DOWNLOADED("Downloaded"),
-    MOVED("Moved"),
-    SKIPPED("Up to date"),
-    FAILED("Failed");
-
-    fun matches(action: String): Boolean = when (this) {
-        ALL -> true
-        UPLOADED -> action == "uploaded"
-        DOWNLOADED -> action == "downloaded"
-        MOVED -> action == "moved_to_drive" || action == "moved_to_local"
-        SKIPPED -> action == "skipped"
-        FAILED -> action == "failed"
-    }
-}
-
-enum class SyncPhase {
-    IDLE,
-    STARTING,
-    SCANNING,
-    SYNCING,
-    SUCCEEDED,
-    FAILED,
-    CANCELLED
-}
-
-data class SyncWorkUiState(
-    val phase: SyncPhase = SyncPhase.IDLE,
-    val statusLabel: String = "Ready to Sync",
-    val progressSubtitle: String = "",
-    val currentFile: String = "",
-    val done: Int = 0,
-    val total: Int = 0,
-    val uploaded: Int = 0,
-    val downloaded: Int = 0,
-    val moved: Int = 0,
-    val skipped: Int = 0,
-    val failed: Int = 0,
-    val activeSlots: List<ActiveTransferSlot> = emptyList(),
-    val errorMessage: String? = null
-) {
-    val isSyncing: Boolean
-        get() = phase == SyncPhase.STARTING || phase == SyncPhase.SCANNING || phase == SyncPhase.SYNCING
-
-    val transferredCount: Int
-        get() = uploaded + downloaded + moved
-
-    val progressFraction: Float
-        get() = if (total > 0) (done.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
-
-    val progressPercent: Int
-        get() = if (total > 0) ((done * 100) / total).coerceIn(0, 100) else 0
-}
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -118,6 +67,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val failedFileCount: StateFlow<Int> = syncRepository.observeFailedCount()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+
+    val pendingConflicts: StateFlow<List<SyncConflict>> = syncRepository.observePendingConflicts()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val logFilterCounts: StateFlow<SyncLogFilterCounts> = allLogs.map { logs ->
+        SyncLogFilterCounts(
+            all = logs.size,
+            success = logs.count { SyncLogFilter.SUCCESS.matches(it.action) },
+            errors = logs.count { SyncLogFilter.ERRORS.matches(it.action) }
+        )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SyncLogFilterCounts())
 
     private val _logFilter = MutableStateFlow(SyncLogFilter.ALL)
     val logFilter: StateFlow<SyncLogFilter> = _logFilter.asStateFlow()
@@ -157,6 +117,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _driveQuotaState = MutableStateFlow<DriveQuotaState>(DriveQuotaState.SignedOut)
     val driveQuotaState: StateFlow<DriveQuotaState> = _driveQuotaState.asStateFlow()
+
+    private val _driveBrowserState = MutableStateFlow(DriveBrowserUiState())
+    val driveBrowserState: StateFlow<DriveBrowserUiState> = _driveBrowserState.asStateFlow()
 
     private val _syncState = MutableStateFlow(SyncWorkUiState())
     val syncState: StateFlow<SyncWorkUiState> = _syncState.asStateFlow()
@@ -228,6 +191,145 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
     }
+
+    // ═══════ Interactive Google Drive Folder Browser ═══════
+
+    fun openDriveBrowserRoot() {
+        val rootItem = DriveFolderItem("root", "My Drive")
+        loadDriveFolder(
+            targetFolder = rootItem,
+            breadcrumbs = listOf(rootItem)
+        )
+    }
+
+    fun navigateIntoDriveFolder(folder: DriveFolderItem) {
+        val currentCrumbs = _driveBrowserState.value.breadcrumbs
+        val updatedCrumbs = if (currentCrumbs.lastOrNull()?.id == folder.id) {
+            currentCrumbs
+        } else {
+            currentCrumbs + folder
+        }
+        loadDriveFolder(targetFolder = folder, breadcrumbs = updatedCrumbs)
+    }
+
+    fun navigateDriveBreadcrumb(index: Int) {
+        val crumbs = _driveBrowserState.value.breadcrumbs
+        if (index !in crumbs.indices) return
+        val updated = crumbs.take(index + 1)
+        loadDriveFolder(targetFolder = updated.last(), breadcrumbs = updated)
+    }
+
+    fun navigateDriveUp() {
+        val crumbs = _driveBrowserState.value.breadcrumbs
+        if (crumbs.size <= 1) return
+        val updated = crumbs.dropLast(1)
+        loadDriveFolder(targetFolder = updated.last(), breadcrumbs = updated)
+    }
+
+    fun retryDriveFolderLoad() {
+        val state = _driveBrowserState.value
+        loadDriveFolder(state.currentFolder, state.breadcrumbs)
+    }
+
+    fun createDriveFolder(name: String) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) {
+            emitMessage("Enter a folder name")
+            return
+        }
+        if (_signedInEmail.value == null) {
+            emitMessage("Please sign in with Google first")
+            return
+        }
+
+        val current = _driveBrowserState.value
+        viewModelScope.launch {
+            _driveBrowserState.value = current.copy(isCreatingFolder = true, errorMessage = null)
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val resolver = DriveFolderResolver(app, "root")
+                    val created = resolver.createChildFolder(current.currentFolder.id, trimmed)
+                    val refreshed = resolver.listChildFolders(current.currentFolder.id)
+                    created to refreshed
+                }
+            }
+            result.fold(
+                onSuccess = { (created, refreshed) ->
+                    _driveBrowserState.value = _driveBrowserState.value.copy(
+                        currentFolder = created,
+                        breadcrumbs = current.breadcrumbs + created,
+                        subfolders = emptyList(),
+                        isCreatingFolder = false,
+                        isLoading = true,
+                        errorMessage = null
+                    )
+                    // Load subfolders of the newly created/opened folder cleanly
+                    loadDriveFolder(
+                        targetFolder = created,
+                        breadcrumbs = current.breadcrumbs + created
+                    )
+                    emitMessage("Created Drive folder \"${created.name}\"")
+                },
+                onFailure = { err ->
+                    _driveBrowserState.value = _driveBrowserState.value.copy(
+                        isCreatingFolder = false,
+                        errorMessage = err.message ?: "Unable to create Drive folder"
+                    )
+                }
+            )
+        }
+    }
+
+    private fun loadDriveFolder(
+        targetFolder: DriveFolderItem,
+        breadcrumbs: List<DriveFolderItem>
+    ) {
+        if (_signedInEmail.value == null) {
+            _driveBrowserState.value = DriveBrowserUiState(
+                currentFolder = targetFolder,
+                breadcrumbs = breadcrumbs,
+                subfolders = emptyList(),
+                isLoading = false,
+                errorMessage = null
+            )
+            return
+        }
+
+        viewModelScope.launch {
+            _driveBrowserState.value = _driveBrowserState.value.copy(
+                currentFolder = targetFolder,
+                breadcrumbs = breadcrumbs,
+                isLoading = true,
+                errorMessage = null
+            )
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    DriveFolderResolver(app, "root").listChildFolders(targetFolder.id)
+                }
+            }
+            result.fold(
+                onSuccess = { folders ->
+                    _driveBrowserState.value = _driveBrowserState.value.copy(
+                        currentFolder = targetFolder,
+                        breadcrumbs = breadcrumbs,
+                        subfolders = folders,
+                        isLoading = false,
+                        errorMessage = null
+                    )
+                },
+                onFailure = { err ->
+                    _driveBrowserState.value = _driveBrowserState.value.copy(
+                        currentFolder = targetFolder,
+                        breadcrumbs = breadcrumbs,
+                        isLoading = false,
+                        errorMessage = err.message ?: "Unable to load Google Drive folders"
+                    )
+                }
+            )
+        }
+    }
+
+    // ═══════ WorkManager Observation ═══════
 
     private fun observeWorkState() {
         viewModelScope.launch {
@@ -369,10 +471,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _logSearchQuery.value = query
     }
 
-    fun addSyncPair(localPath: String, driveFolderId: String, syncMode: SyncMode = settings.value.defaultSyncMode) {
+    fun addSyncPair(
+        localPath: String,
+        driveFolderId: String,
+        driveFolderName: String = driveFolderId,
+        syncMode: SyncMode = settings.value.defaultSyncMode
+    ) {
         viewModelScope.launch {
-            syncRepository.addPair(localPath, driveFolderId, syncMode)
-            emitMessage("Added folder pair (${syncMode.shortLabel})")
+            val resolvedName = if (driveFolderName.isBlank() || driveFolderName == driveFolderId) {
+                if (_signedInEmail.value != null) {
+                    withContext(Dispatchers.IO) {
+                        DriveFolderResolver(app, driveFolderId).getFolderDisplayName(driveFolderId)
+                    }
+                } else {
+                    driveFolderId
+                }
+            } else {
+                driveFolderName
+            }
+            syncRepository.addPair(
+                localPath = localPath,
+                driveFolderId = driveFolderId,
+                driveFolderName = resolvedName,
+                syncMode = syncMode
+            )
+            emitMessage("Added folder pair (${syncMode.shortLabel} → $resolvedName)")
         }
     }
 
@@ -395,6 +518,57 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             syncRepository.clearHistory()
             emitMessage("Sync logs cleared")
         }
+    }
+
+    fun resolveConflict(conflictId: Long, choice: ConflictResolutionChoice) {
+        if (_signedInEmail.value == null) {
+            emitMessage("Please sign in with Google first")
+            return
+        }
+        val request = OneTimeWorkRequestBuilder<ConflictResolutionWorker>()
+            .setInputData(
+                workDataOf(
+                    ConflictResolutionWorker.KEY_CONFLICT_ID to conflictId,
+                    ConflictResolutionWorker.KEY_CHOICE to choice.name
+                )
+            )
+            .setConstraints(
+                Constraints.Builder()
+                    .setRequiredNetworkType(NetworkType.CONNECTED)
+                    .build()
+            )
+            .build()
+
+        workManager.enqueueUniqueWork(
+            ConflictResolutionWorker.WORK_NAME_CONFLICT_RESOLVE,
+            ExistingWorkPolicy.APPEND_OR_REPLACE,
+            request
+        )
+        emitMessage("Resolving conflict: ${choice.label}…")
+    }
+
+    fun resolveAllConflictsWithDefault() {
+        if (_signedInEmail.value == null) {
+            emitMessage("Please sign in with Google first")
+            return
+        }
+        val request = OneTimeWorkRequestBuilder<ConflictResolutionWorker>()
+            .setInputData(
+                workDataOf(ConflictResolutionWorker.KEY_RESOLVE_ALL_DEFAULT to true)
+            )
+            .setConstraints(
+                Constraints.Builder()
+                    .setRequiredNetworkType(NetworkType.CONNECTED)
+                    .build()
+            )
+            .build()
+
+        workManager.enqueueUniqueWork(
+            ConflictResolutionWorker.WORK_NAME_CONFLICT_RESOLVE,
+            ExistingWorkPolicy.APPEND_OR_REPLACE,
+            request
+        )
+        emitMessage("Applying Newest-Wins resolution to all conflicts…")
     }
 
     fun triggerSyncNow(forceSync: Boolean = false, targetPairId: Long? = null) {
@@ -446,6 +620,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 emitMessage("Syncing $folderName…")
             } else if (forceSync) {
                 emitMessage("Full re-sync started")
+            } else {
+                emitMessage("Syncing all ${currentPairs.size} folder pair${if (currentPairs.size == 1) "" else "s"}…")
             }
         }
     }
@@ -591,6 +767,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setDefaultSyncMode(mode: SyncMode) {
         settingsRepository.setDefaultSyncMode(mode)
         emitMessage("Default sync type set to ${mode.title}")
+    }
+
+    fun setPauseOnTwoWayConflict(pause: Boolean) {
+        settingsRepository.setPauseOnTwoWayConflict(pause)
+        emitMessage(
+            if (pause) {
+                "Two-way conflicts will notify and pause for manual review"
+            } else {
+                "Two-way conflicts will auto-apply Newest-Wins while still notifying"
+            }
+        )
     }
 
     fun addCustomExcludedDir(rawDir: String) {

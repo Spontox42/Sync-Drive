@@ -76,6 +76,7 @@ import com.example.drivesyncfix.ui.SyncPhase
 import com.example.drivesyncfix.ui.SyncWorkUiState
 import com.example.drivesyncfix.ui.components.ConfirmActionDialog
 import com.example.drivesyncfix.ui.components.IntervalPickerDialog
+import com.example.drivesyncfix.ui.components.PendingConflictsBanner
 import com.example.drivesyncfix.ui.components.StorageUsageDonutCard
 import com.example.drivesyncfix.ui.theme.LocalTelemetryColors
 import com.example.drivesyncfix.ui.theme.MonoMetricStyle
@@ -89,11 +90,13 @@ fun StatusScreen(
     driveQuotaState: DriveQuotaState,
     syncState: SyncWorkUiState,
     failedFileCount: Int,
+    pendingConflictsCount: Int,
     settings: SyncSettings,
     onSignInClick: () -> Unit,
     onSignOutConfirm: () -> Unit,
     onGrantStorageClick: () -> Unit,
     onRefreshStorageClick: () -> Unit,
+    onReviewConflictsClick: () -> Unit,
     onSyncNowClick: () -> Unit,
     onCancelSyncClick: () -> Unit,
     onRetryFailedClick: () -> Unit,
@@ -214,6 +217,17 @@ fun StatusScreen(
                         }
                     }
                 }
+            }
+        }
+
+        // 2.5 Pending Two-Way Conflict Alert Banner
+        if (pendingConflictsCount > 0) {
+            item(key = "pending_conflicts_banner") {
+                PendingConflictsBanner(
+                    conflictCount = pendingConflictsCount,
+                    onReviewClick = onReviewConflictsClick,
+                    modifier = Modifier.widthIn(max = 640.dp)
+                )
             }
         }
 

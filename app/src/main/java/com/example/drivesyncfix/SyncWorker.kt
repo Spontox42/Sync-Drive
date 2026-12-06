@@ -11,9 +11,11 @@ import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import com.example.drivesyncfix.data.SyncSettings
 import com.example.drivesyncfix.data.SyncSettingsRepository
+import com.example.drivesyncfix.domain.ConflictResolutionChoice
 import com.example.drivesyncfix.domain.LocalFileSnapshot
 import com.example.drivesyncfix.domain.RemoteFileSnapshot
 import com.example.drivesyncfix.domain.SyncActionDecision
+import com.example.drivesyncfix.domain.SyncConflictEvaluator
 import com.example.drivesyncfix.domain.SyncConflictResolver
 import com.example.drivesyncfix.domain.SyncMode
 import com.example.drivesyncfix.domain.TransferSlotParser
@@ -102,6 +104,7 @@ class SyncWorker(
     private val atomicMoved = AtomicInteger(0)
     private val atomicSkipped = AtomicInteger(0)
     private val atomicFailed = AtomicInteger(0)
+    private val atomicConflicts = AtomicInteger(0)
     private val activeSlots = ConcurrentHashMap<Int, ActiveTransfer>()
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
@@ -131,6 +134,7 @@ class SyncWorker(
         val db = SyncDatabase.getInstance(applicationContext)
         val syncedDao = db.syncedFileDao()
         val logDao = db.syncLogDao()
+        val conflictDao = db.syncConflictDao()
         val settingsRepo = SyncSettingsRepository(applicationContext)
         val currentSettings = settingsRepo.currentSettings()
         val parallelWorkers = currentSettings.parallelUploads.coerceIn(
@@ -315,6 +319,65 @@ class SyncWorker(
                         )
                     }
 
+                    val isTwoWayConflict = mode == SyncMode.TWO_WAY &&
+                        !forceSync &&
+                        SyncConflictEvaluator.isTwoWayConflict(localSnap, remoteSnap)
+
+                    if (isTwoWayConflict && localScanned != null && remoteFile != null && localSnap != null && remoteSnap != null) {
+                        val defaultChoice = SyncConflictEvaluator.recommendedDefaultChoice(localSnap, remoteSnap)
+                        val existingConflict = conflictDao.findPendingByLocalPath(localScanned.file.path)
+                        if (existingConflict != null) {
+                            conflictDao.updatePendingSnapshot(
+                                id = existingConflict.id,
+                                localSize = localSnap.size,
+                                localModifiedMs = localSnap.lastModifiedMs,
+                                remoteSize = remoteSnap.size,
+                                remoteModifiedMs = remoteSnap.modifiedTimeMs,
+                                driveFileId = remoteFile.id,
+                                defaultChoice = defaultChoice.name,
+                                detectedAt = now
+                            )
+                        } else {
+                            conflictDao.insert(
+                                SyncConflict(
+                                    pairId = pair.id,
+                                    pairName = pair.localDisplayName,
+                                    fileName = localScanned.file.name,
+                                    relativePath = relPath,
+                                    localPath = localScanned.file.path,
+                                    driveFileId = remoteFile.id,
+                                    driveFolderId = remoteFile.parentFolderId,
+                                    localSize = localSnap.size,
+                                    localModifiedMs = localSnap.lastModifiedMs,
+                                    remoteSize = remoteSnap.size,
+                                    remoteModifiedMs = remoteSnap.modifiedTimeMs,
+                                    defaultChoice = defaultChoice.name,
+                                    detectedAt = now
+                                )
+                            )
+                        }
+
+                        if (currentSettings.pauseOnTwoWayConflict) {
+                            atomicConflicts.incrementAndGet()
+                            val defaultLabel = if (defaultChoice == ConflictResolutionChoice.KEEP_LOCAL) {
+                                "Default (Newest): Keep Device copy"
+                            } else {
+                                "Default (Newest): Keep Drive copy"
+                            }
+                            logDao.insert(
+                                SyncLog(
+                                    fileName = localScanned.file.name,
+                                    filePath = localScanned.file.path,
+                                    action = "conflict",
+                                    fileSize = localSnap.size.coerceAtLeast(remoteSnap.size),
+                                    errorMessage = "Two-Way conflict detected • $defaultLabel",
+                                    syncPairName = pair.localDisplayName
+                                )
+                            )
+                            continue
+                        }
+                    }
+
                     val decision = SyncConflictResolver.decide(
                         mode = mode,
                         local = localSnap,
@@ -371,15 +434,25 @@ class SyncWorker(
 
             if (tasks.isEmpty()) {
                 val totalSkipped = atomicSkipped.get()
+                val conflictCount = atomicConflicts.get()
+                val pendingConflicts = conflictDao.getPending()
+                ConflictNotificationHelper.postConflictNotification(applicationContext, pendingConflicts)
+                val completeMsg = if (conflictCount > 0) {
+                    "$conflictCount Two-Way conflict(s) detected — review or override"
+                } else {
+                    "All $totalItemsConsidered files up to date"
+                }
                 reportProgress(
                     STATUS_COMPLETE,
-                    "All $totalItemsConsidered files up to date",
+                    completeMsg,
                     "",
                     totalItemsConsidered,
                     totalItemsConsidered
                 )
-                safeSetForeground("All $totalItemsConsidered files up to date")
-                notifySyncComplete("SyncDrive", "All $totalItemsConsidered files are up to date ($totalSkipped skipped)")
+                safeSetForeground(completeMsg)
+                if (conflictCount == 0) {
+                    notifySyncComplete("SyncDrive", "All $totalItemsConsidered files are up to date ($totalSkipped skipped)")
+                }
                 return Result.success(buildOutputData(totalItemsConsidered))
             }
         }
@@ -507,6 +580,9 @@ class SyncWorker(
         val finalMoved = atomicMoved.get()
         val finalSkipped = atomicSkipped.get()
         val finalFailed = atomicFailed.get()
+        val finalConflicts = atomicConflicts.get()
+
+        ConflictNotificationHelper.postConflictNotification(applicationContext, conflictDao.getPending())
 
         reportProgress(
             STATUS_COMPLETE,
@@ -520,6 +596,7 @@ class SyncWorker(
             if (finalUploaded > 0) add("$finalUploaded uploaded")
             if (finalDownloaded > 0) add("$finalDownloaded downloaded")
             if (finalMoved > 0) add("$finalMoved moved")
+            if (finalConflicts > 0) add("$finalConflicts conflicts")
             add("$finalSkipped skipped")
             if (finalFailed > 0) add("$finalFailed failed")
         }.joinToString(", ")
