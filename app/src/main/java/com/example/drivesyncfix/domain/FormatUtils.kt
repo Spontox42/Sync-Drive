@@ -34,6 +34,13 @@ object FormatUtils {
         return SimpleDateFormat(pattern, locale).format(Date(timestamp))
     }
 
+    fun formatFullTimestamp(
+        timestamp: Long,
+        locale: Locale = Locale.getDefault()
+    ): String {
+        return SimpleDateFormat("MMM d, yyyy · HH:mm:ss", locale).format(Date(timestamp))
+    }
+
     fun formatIntervalLabel(intervalHours: Int): String = when (intervalHours) {
         1 -> "Every 1h"
         3 -> "Every 3h"

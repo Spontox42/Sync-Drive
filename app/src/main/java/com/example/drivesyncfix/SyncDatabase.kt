@@ -1,6 +1,9 @@
 package com.example.drivesyncfix
 
 import androidx.room.*
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
+import com.example.drivesyncfix.domain.SyncMode
 
 @Entity(tableName = "synced_files", primaryKeys = ["localPath"])
 data class SyncedFile(
@@ -30,15 +33,18 @@ interface SyncedFileDao {
     fun delete(path: String)
 }
 
-/** One "sync this device folder into this Drive folder" mapping, like the folder pairs in the old app. */
+/** One "sync this device folder with this Drive folder" mapping with configurable [syncMode]. */
 @Entity(tableName = "sync_pairs")
 data class SyncPair(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val localPath: String,
     val localDisplayName: String,
     val driveFolderId: String,
-    val driveFolderName: String
-)
+    val driveFolderName: String,
+    val syncMode: String = SyncMode.UPLOAD_ONLY.name
+) {
+    fun resolvedSyncMode(): SyncMode = SyncMode.fromStorageValue(syncMode)
+}
 
 @Dao
 interface SyncPairDao {
@@ -54,11 +60,14 @@ interface SyncPairDao {
     @Insert
     fun insert(pair: SyncPair): Long
 
+    @Query("UPDATE sync_pairs SET syncMode = :syncMode WHERE id = :id")
+    fun updateSyncMode(id: Long, syncMode: String)
+
     @Query("DELETE FROM sync_pairs WHERE id = :id")
     fun delete(id: Long)
 }
 
-@Database(entities = [SyncedFile::class, SyncPair::class, SyncLog::class], version = 4, exportSchema = false)
+@Database(entities = [SyncedFile::class, SyncPair::class, SyncLog::class], version = 5, exportSchema = false)
 abstract class SyncDatabase : RoomDatabase() {
     abstract fun syncedFileDao(): SyncedFileDao
     abstract fun syncPairDao(): SyncPairDao
@@ -67,6 +76,14 @@ abstract class SyncDatabase : RoomDatabase() {
     companion object {
         @Volatile private var INSTANCE: SyncDatabase? = null
 
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE sync_pairs ADD COLUMN syncMode TEXT NOT NULL DEFAULT '${SyncMode.UPLOAD_ONLY.name}'"
+                )
+            }
+        }
+
         fun getInstance(context: android.content.Context): SyncDatabase =
             INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -74,9 +91,9 @@ abstract class SyncDatabase : RoomDatabase() {
                     SyncDatabase::class.java,
                     "drivesyncfix.db"
                 )
-                    .fallbackToDestructiveMigration() // fine pre-release; switch to a real Migration once you rely on this data
+                    .addMigrations(MIGRATION_4_5)
+                    .fallbackToDestructiveMigration(dropAllTables = false)
                     .build().also { INSTANCE = it }
             }
     }
 }
-

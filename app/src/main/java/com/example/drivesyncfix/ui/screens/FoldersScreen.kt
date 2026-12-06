@@ -5,6 +5,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -48,7 +50,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.drivesyncfix.R
 import com.example.drivesyncfix.SyncPair
+import com.example.drivesyncfix.domain.SyncMode
 import com.example.drivesyncfix.ui.components.ConfirmActionDialog
+import com.example.drivesyncfix.ui.components.SyncModePickerDialog
+import com.example.drivesyncfix.ui.components.syncModeIcon
+import com.example.drivesyncfix.ui.theme.LocalTelemetryColors
 import com.example.drivesyncfix.ui.theme.MonoPathStyle
 
 @Composable
@@ -59,10 +65,12 @@ fun FoldersScreen(
     onAddFolderClick: () -> Unit,
     onPairClick: (SyncPair) -> Unit,
     onQuickSyncPair: (SyncPair) -> Unit,
+    onChangeSyncMode: (SyncPair, SyncMode) -> Unit,
     onRemovePairConfirmed: (SyncPair) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var pairPendingDelete by remember { mutableStateOf<SyncPair?>(null) }
+    var pairEditingMode by remember { mutableStateOf<SyncPair?>(null) }
 
     Column(
         modifier = modifier
@@ -82,7 +90,7 @@ fun FoldersScreen(
             )
             Spacer(modifier = Modifier.height(2.dp))
             Text(
-                text = "Tap any folder to inspect backup status, or quick-sync a single pair.",
+                text = "Tap a folder to inspect files, tap its sync badge to change sync mode, or quick-sync.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -120,7 +128,7 @@ fun FoldersScreen(
                         style = MaterialTheme.typography.titleMedium
                     )
                     Text(
-                        text = "Link a local device folder to a Google Drive folder to start automatic resilient backups.",
+                        text = "Link a local device folder to a Google Drive folder and choose Two-Way, Upload, Download, or Move sync.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center
@@ -141,6 +149,7 @@ fun FoldersScreen(
                         pair = pair,
                         canQuickSync = isSignedIn && !isSyncing,
                         onClick = { onPairClick(pair) },
+                        onModeBadgeClick = { pairEditingMode = pair },
                         onQuickSync = { onQuickSyncPair(pair) },
                         onDeleteClick = { pairPendingDelete = pair }
                     )
@@ -171,11 +180,23 @@ fun FoldersScreen(
         }
     }
 
+    pairEditingMode?.let { pair ->
+        val folderName = pair.localPath.substringAfterLast("/").ifEmpty { "Internal Storage" }
+        SyncModePickerDialog(
+            title = "Sync Type for \"$folderName\"",
+            currentMode = pair.resolvedSyncMode(),
+            onDismiss = { pairEditingMode = null },
+            onSelectMode = { selectedMode ->
+                onChangeSyncMode(pair, selectedMode)
+            }
+        )
+    }
+
     pairPendingDelete?.let { pair ->
         val folderName = pair.localPath.substringAfterLast("/").ifEmpty { "Internal Storage" }
         ConfirmActionDialog(
             title = "Remove Folder Pair?",
-            message = "Stop syncing \"$folderName\" to Google Drive? No files on your device or in Google Drive will be deleted.",
+            message = "Stop syncing \"$folderName\" with Google Drive? No files on your device or in Google Drive will be deleted.",
             confirmLabel = "Remove",
             isDestructive = true,
             onDismiss = { pairPendingDelete = null },
@@ -184,14 +205,18 @@ fun FoldersScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SyncPairCard(
     pair: SyncPair,
     canQuickSync: Boolean,
     onClick: () -> Unit,
+    onModeBadgeClick: () -> Unit,
     onQuickSync: () -> Unit,
     onDeleteClick: () -> Unit
 ) {
+    val telemetry = LocalTelemetryColors.current
+    val mode = pair.resolvedSyncMode()
     val folderName = pair.localPath.substringAfterLast("/").ifEmpty { "Internal Storage" }
     val driveLabel = if (pair.driveFolderName.length > 22) {
         "${pair.driveFolderName.take(22)}…"
@@ -246,29 +271,79 @@ private fun SyncPairCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                Spacer(modifier = Modifier.height(6.dp))
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    shape = CircleShape
+                Spacer(modifier = Modifier.height(7.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    // Tappable Sync Mode Badge
+                    Surface(
+                        color = if (mode.isDestructiveMove) {
+                            telemetry.skippedContainer
+                        } else {
+                            MaterialTheme.colorScheme.primaryContainer
+                        },
+                        shape = CircleShape,
+                        border = if (mode.isDestructiveMove) {
+                            BorderStroke(1.dp, telemetry.warningBorder)
+                        } else {
+                            null
+                        },
+                        modifier = Modifier
+                            .clickable(onClick = onModeBadgeClick)
+                            .testTag("pair_sync_mode_badge_${pair.id}")
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.CloudQueue,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(13.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = driveLabel,
-                            style = MonoPathStyle,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = syncModeIcon(mode),
+                                contentDescription = "Change sync mode for $folderName",
+                                tint = if (mode.isDestructiveMove) {
+                                    telemetry.skipped
+                                } else {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                },
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = mode.shortLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (mode.isDestructiveMove) {
+                                    telemetry.skipped
+                                } else {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                }
+                            )
+                        }
+                    }
+
+                    // Drive destination pill
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = CircleShape
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CloudQueue,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = driveLabel,
+                                style = MonoPathStyle,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             }

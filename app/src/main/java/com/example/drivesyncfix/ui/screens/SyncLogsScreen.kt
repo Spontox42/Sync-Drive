@@ -2,6 +2,7 @@ package com.example.drivesyncfix.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,14 +22,17 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Clear
+import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.DriveFileMove
 import androidx.compose.material.icons.rounded.ErrorOutline
-import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.MoveToInbox
+import androidx.compose.material.icons.rounded.ReceiptLong
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -48,6 +52,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
@@ -56,25 +62,27 @@ import androidx.compose.ui.unit.dp
 import com.example.drivesyncfix.R
 import com.example.drivesyncfix.SyncLog
 import com.example.drivesyncfix.domain.FormatUtils
-import com.example.drivesyncfix.ui.HistoryFilter
+import com.example.drivesyncfix.ui.SyncLogFilter
 import com.example.drivesyncfix.ui.components.ConfirmActionDialog
+import com.example.drivesyncfix.ui.components.SyncLogDetailDialog
 import com.example.drivesyncfix.ui.theme.LocalTelemetryColors
 import com.example.drivesyncfix.ui.theme.MonoMetricStyle
 
 @Composable
-fun HistoryScreen(
+fun SyncLogsScreen(
     logs: List<SyncLog>,
-    selectedFilter: HistoryFilter,
+    selectedFilter: SyncLogFilter,
     searchQuery: String,
     failedFileCount: Int,
     isSyncing: Boolean,
-    onFilterChange: (HistoryFilter) -> Unit,
+    onFilterChange: (SyncLogFilter) -> Unit,
     onSearchQueryChange: (String) -> Unit,
     onRetryFailedClick: () -> Unit,
-    onClearHistoryConfirmed: () -> Unit,
+    onClearLogsConfirmed: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var showClearConfirm by remember { mutableStateOf(false) }
+    var selectedLog by remember { mutableStateOf<SyncLog?>(null) }
     val telemetry = LocalTelemetryColors.current
 
     Column(
@@ -96,7 +104,7 @@ fun HistoryScreen(
                 if (searchQuery.isNotEmpty()) {
                     IconButton(
                         onClick = { onSearchQueryChange("") },
-                        modifier = Modifier.testTag("history_search_clear")
+                        modifier = Modifier.testTag("sync_logs_search_clear")
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Clear,
@@ -110,10 +118,10 @@ fun HistoryScreen(
                 .fillMaxWidth()
                 .widthIn(max = 640.dp)
                 .padding(top = 12.dp)
-                .testTag("history_search_input")
+                .testTag("sync_logs_search_input")
         )
 
-        // Filter Chips
+        // Filter Chips (All, Uploaded, Downloaded, Moved, Up to date, Failed)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -122,12 +130,12 @@ fun HistoryScreen(
                 .padding(vertical = 10.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            HistoryFilter.entries.forEach { filter ->
+            SyncLogFilter.entries.forEach { filter ->
                 FilterChip(
                     selected = filter == selectedFilter,
                     onClick = { onFilterChange(filter) },
                     label = { Text(filter.label) },
-                    modifier = Modifier.testTag("history_filter_${filter.name.lowercase()}")
+                    modifier = Modifier.testTag("sync_logs_filter_${filter.name.lowercase()}")
                 )
             }
         }
@@ -146,20 +154,24 @@ fun HistoryScreen(
                     modifier = Modifier.padding(24.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.History,
+                        imageVector = Icons.Rounded.ReceiptLong,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(44.dp)
                     )
                     Text(
-                        text = if (searchQuery.isNotBlank()) "No Matching Activity" else "No Sync History Yet",
+                        text = if (searchQuery.isNotBlank() || selectedFilter != SyncLogFilter.ALL) {
+                            "No Matching Sync Logs"
+                        } else {
+                            "No Sync Logs Yet"
+                        },
                         style = MaterialTheme.typography.titleMedium
                     )
                     Text(
-                        text = if (searchQuery.isNotBlank()) {
-                            "Try clearing the search query or switching the status filter."
+                        text = if (searchQuery.isNotBlank() || selectedFilter != SyncLogFilter.ALL) {
+                            "Try clearing the search query or selecting a different status filter."
                         } else {
-                            "Run a sync to inspect uploaded, skipped, and failed file records here."
+                            "Run a sync to inspect recent uploads, downloads, moved files, timestamps, and errors here."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -172,12 +184,16 @@ fun HistoryScreen(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .widthIn(max = 640.dp),
+                    .widthIn(max = 640.dp)
+                    .testTag("sync_logs_list"),
                 contentPadding = PaddingValues(bottom = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 items(logs, key = { it.id }) { log ->
-                    SyncLogCard(log = log)
+                    SyncLogRowCard(
+                        log = log,
+                        onClick = { selectedLog = log }
+                    )
                 }
             }
         }
@@ -198,7 +214,7 @@ fun HistoryScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(48.dp)
-                        .testTag("retry_failed_history_button")
+                        .testTag("retry_failed_logs_button")
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Refresh,
@@ -215,7 +231,7 @@ fun HistoryScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(48.dp)
-                    .testTag("clear_history_button")
+                    .testTag("clear_sync_logs_button")
             ) {
                 Icon(
                     imageVector = Icons.Rounded.DeleteSweep,
@@ -223,80 +239,140 @@ fun HistoryScreen(
                     modifier = Modifier.size(18.dp)
                 )
                 Spacer(modifier = Modifier.width(6.dp))
-                Text("Clear History")
+                Text("Clear Sync Logs")
             }
         }
     }
 
+    selectedLog?.let { log ->
+        SyncLogDetailDialog(
+            log = log,
+            onDismiss = { selectedLog = null }
+        )
+    }
+
     if (showClearConfirm) {
         ConfirmActionDialog(
-            title = "Clear Sync History?",
-            message = "This removes all recorded upload, skip, and failure logs from this device. Your synced files and folder pairs are not affected.",
+            title = "Clear Sync Logs?",
+            message = "This removes all recorded upload, download, move, and error logs from this device. Your synced files and folder pairs are not affected.",
             confirmLabel = "Clear All",
             isDestructive = true,
             onDismiss = { showClearConfirm = false },
-            onConfirm = onClearHistoryConfirmed
+            onConfirm = onClearLogsConfirmed
         )
     }
 }
 
+private data class LogVisualStyle(
+    val icon: ImageVector,
+    val statusBadgeIcon: ImageVector,
+    val tint: Color,
+    val container: Color,
+    val summary: String,
+    val statusDescription: String
+)
+
 @Composable
-private fun SyncLogCard(log: SyncLog) {
+private fun SyncLogRowCard(
+    log: SyncLog,
+    onClick: () -> Unit
+) {
     val telemetry = LocalTelemetryColors.current
-    val (icon, tint, container, detailText) = when (log.action) {
-        "uploaded" -> Quad(
-            Icons.Rounded.CloudUpload,
-            telemetry.uploaded,
-            telemetry.uploadedContainer,
-            "Uploaded • ${FormatUtils.formatFileSize(log.fileSize)}"
+    val sizeLabel = FormatUtils.formatFileSize(log.fileSize)
+    val style = when (log.action) {
+        "uploaded" -> LogVisualStyle(
+            icon = Icons.Rounded.CloudUpload,
+            statusBadgeIcon = Icons.Rounded.CheckCircle,
+            tint = telemetry.uploaded,
+            container = telemetry.uploadedContainer,
+            summary = "Uploaded • $sizeLabel",
+            statusDescription = "Success: uploaded"
         )
-        "skipped" -> Quad(
-            Icons.Rounded.SkipNext,
-            telemetry.skipped,
-            telemetry.skippedContainer,
-            "Skipped (already on Drive)"
+        "downloaded" -> LogVisualStyle(
+            icon = Icons.Rounded.CloudDownload,
+            statusBadgeIcon = Icons.Rounded.CheckCircle,
+            tint = MaterialTheme.colorScheme.primary,
+            container = MaterialTheme.colorScheme.primaryContainer,
+            summary = "Downloaded • $sizeLabel",
+            statusDescription = "Success: downloaded"
         )
-        "failed" -> Quad(
-            Icons.Rounded.ErrorOutline,
-            telemetry.failed,
-            telemetry.failedContainer,
-            log.errorMessage ?: "Upload failed"
+        "moved_to_drive" -> LogVisualStyle(
+            icon = Icons.Rounded.DriveFileMove,
+            statusBadgeIcon = Icons.Rounded.CheckCircle,
+            tint = telemetry.skipped,
+            container = telemetry.skippedContainer,
+            summary = "Moved to Drive • $sizeLabel",
+            statusDescription = "Success: moved to Drive"
         )
-        else -> Quad(
-            Icons.Rounded.History,
-            MaterialTheme.colorScheme.onSurfaceVariant,
-            MaterialTheme.colorScheme.surfaceVariant,
-            log.action
+        "moved_to_local" -> LogVisualStyle(
+            icon = Icons.Rounded.MoveToInbox,
+            statusBadgeIcon = Icons.Rounded.CheckCircle,
+            tint = telemetry.skipped,
+            container = telemetry.skippedContainer,
+            summary = "Moved to Device • $sizeLabel",
+            statusDescription = "Success: moved to device"
+        )
+        "skipped" -> LogVisualStyle(
+            icon = Icons.Rounded.CheckCircle,
+            statusBadgeIcon = Icons.Rounded.CheckCircle,
+            tint = telemetry.uploaded,
+            container = telemetry.uploadedContainer,
+            summary = "Up to date • $sizeLabel",
+            statusDescription = "Up to date"
+        )
+        "failed" -> LogVisualStyle(
+            icon = Icons.Rounded.ErrorOutline,
+            statusBadgeIcon = Icons.Rounded.ErrorOutline,
+            tint = telemetry.failed,
+            container = telemetry.failedContainer,
+            summary = log.errorMessage ?: "Transfer failed",
+            statusDescription = "Error: failed"
+        )
+        else -> LogVisualStyle(
+            icon = Icons.Rounded.ReceiptLong,
+            statusBadgeIcon = Icons.Rounded.CheckCircle,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            container = MaterialTheme.colorScheme.surfaceVariant,
+            summary = "${log.action} • $sizeLabel",
+            statusDescription = log.action
         )
     }
 
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .testTag("sync_log_item_${log.id}"),
         shape = MaterialTheme.shapes.small,
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (log.action == "failed") telemetry.failed.copy(alpha = 0.45f) else MaterialTheme.colorScheme.outlineVariant
+        )
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .padding(horizontal = 12.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Surface(
-                color = container,
+                color = style.container,
                 shape = CircleShape,
-                modifier = Modifier.size(34.dp)
+                modifier = Modifier.size(38.dp)
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
-                        imageVector = icon,
-                        contentDescription = log.action,
-                        tint = tint,
-                        modifier = Modifier.size(18.dp)
+                        imageVector = style.icon,
+                        contentDescription = style.statusDescription,
+                        tint = style.tint,
+                        modifier = Modifier.size(19.dp)
                     )
                 }
             }
+
             Spacer(modifier = Modifier.width(12.dp))
+
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = log.fileName,
@@ -306,21 +382,42 @@ private fun SyncLogCard(log: SyncLog) {
                 )
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = detailText,
+                    text = style.summary,
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (log.action == "failed") tint else MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (log.action == "failed") style.tint else MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
+                if (log.syncPairName.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = log.syncPairName,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
+
             Spacer(modifier = Modifier.width(8.dp))
-            Text(
-                text = FormatUtils.formatLogTimestamp(log.timestamp),
-                style = MonoMetricStyle,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+
+            Column(
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = FormatUtils.formatLogTimestamp(log.timestamp),
+                    style = MonoMetricStyle,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Icon(
+                    imageVector = style.statusBadgeIcon,
+                    contentDescription = style.statusDescription,
+                    tint = if (log.action == "failed") telemetry.failed else telemetry.uploaded,
+                    modifier = Modifier.size(15.dp)
+                )
+            }
         }
     }
 }
-
-private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)

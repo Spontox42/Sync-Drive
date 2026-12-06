@@ -344,18 +344,21 @@ fun ManualPathDialog(
 @Composable
 fun DriveDestinationDialog(
     localFolder: File,
+    defaultSyncMode: com.example.drivesyncfix.domain.SyncMode = com.example.drivesyncfix.domain.SyncMode.TWO_WAY,
     onDismiss: () -> Unit,
-    onConfirm: (localFolder: File, driveFolderId: String) -> Unit
+    onConfirm: (localFolder: File, driveFolderId: String, syncMode: com.example.drivesyncfix.domain.SyncMode) -> Unit
 ) {
     var rawInput by remember { mutableStateOf("") }
     var validationError by remember { mutableStateOf<String?>(null) }
+    var selectedMode by remember(defaultSyncMode) { mutableStateOf(defaultSyncMode) }
+    var showModePicker by remember { mutableStateOf(false) }
     val extractedId = remember(rawInput) { DriveLinkParser.extractDriveFolderId(rawInput) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
             Text(
-                text = "Sync \"${localFolder.name}\" to Drive",
+                text = "Sync \"${localFolder.name}\" with Drive",
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
@@ -363,7 +366,7 @@ fun DriveDestinationDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "Paste your Google Drive folder URL or raw folder ID below. The folder ID is extracted automatically.",
+                    text = "Paste your Google Drive folder URL or raw folder ID below, then choose how files should sync.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -409,6 +412,45 @@ fun DriveDestinationDialog(
                         }
                     }
                 }
+
+                // Sync Mode picker row
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showModePicker = true }
+                        .testTag("drive_destination_mode_picker")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = syncModeIcon(selectedMode),
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Sync Type: ${selectedMode.title}",
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            Text(
+                                text = selectedMode.description,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
             }
         },
         confirmButton = {
@@ -417,7 +459,7 @@ fun DriveDestinationDialog(
                     if (!DriveLinkParser.isValidDriveFolderId(extractedId)) {
                         validationError = "Please enter a valid Drive folder link or ID"
                     } else {
-                        onConfirm(localFolder, extractedId)
+                        onConfirm(localFolder, extractedId, selectedMode)
                     }
                 },
                 modifier = Modifier.testTag("drive_destination_add_button")
@@ -431,6 +473,15 @@ fun DriveDestinationDialog(
             }
         }
     )
+
+    if (showModePicker) {
+        SyncModePickerDialog(
+            title = "Select Sync Type",
+            currentMode = selectedMode,
+            onDismiss = { showModePicker = false },
+            onSelectMode = { selectedMode = it }
+        )
+    }
 }
 
 @Composable

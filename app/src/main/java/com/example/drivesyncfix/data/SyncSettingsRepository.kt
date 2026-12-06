@@ -3,6 +3,7 @@ package com.example.drivesyncfix.data
 import android.content.Context
 import android.content.SharedPreferences
 import com.example.drivesyncfix.FileScanner
+import com.example.drivesyncfix.domain.SyncMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -15,6 +16,7 @@ enum class ThemeMode(val label: String) {
 
 data class SyncSettings(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val defaultSyncMode: SyncMode = SyncMode.TWO_WAY,
     val periodicEnabled: Boolean = false,
     val periodicIntervalHours: Int = 24,
     val periodicWifiOnly: Boolean = false,
@@ -57,6 +59,11 @@ class SyncSettingsRepository(context: Context) {
     fun setThemeMode(mode: ThemeMode) {
         prefs.edit().putString(KEY_THEME_MODE, mode.name).apply()
         updateState { it.copy(themeMode = mode) }
+    }
+
+    fun setDefaultSyncMode(mode: SyncMode) {
+        prefs.edit().putString(KEY_DEFAULT_SYNC_MODE, mode.name).apply()
+        updateState { it.copy(defaultSyncMode = mode) }
     }
 
     fun setPeriodicEnabled(enabled: Boolean) {
@@ -143,6 +150,9 @@ class SyncSettingsRepository(context: Context) {
         val themeName = prefs.getString(KEY_THEME_MODE, ThemeMode.SYSTEM.name)
         val themeMode = ThemeMode.entries.firstOrNull { it.name == themeName } ?: ThemeMode.SYSTEM
 
+        val defaultModeName = prefs.getString(KEY_DEFAULT_SYNC_MODE, SyncMode.TWO_WAY.name)
+        val defaultSyncMode = SyncMode.entries.firstOrNull { it.name == defaultModeName } ?: SyncMode.TWO_WAY
+
         val periodicEnabled = if (prefs.contains(KEY_PERIODIC_ENABLED)) {
             prefs.getBoolean(KEY_PERIODIC_ENABLED, false)
         } else {
@@ -173,6 +183,7 @@ class SyncSettingsRepository(context: Context) {
 
         return SyncSettings(
             themeMode = themeMode,
+            defaultSyncMode = defaultSyncMode,
             periodicEnabled = periodicEnabled,
             periodicIntervalHours = periodicInterval,
             periodicWifiOnly = periodicWifiOnly,
@@ -189,6 +200,7 @@ class SyncSettingsRepository(context: Context) {
         private const val LEGACY_PERIODIC_PREFS = "syncdrive_periodic_prefs"
 
         private const val KEY_THEME_MODE = "theme_mode"
+        private const val KEY_DEFAULT_SYNC_MODE = "default_sync_mode"
         private const val KEY_PERIODIC_ENABLED = "periodic_enabled"
         private const val KEY_PERIODIC_INTERVAL = "periodic_interval_hours"
         private const val KEY_PERIODIC_WIFI_ONLY = "periodic_wifi_only"

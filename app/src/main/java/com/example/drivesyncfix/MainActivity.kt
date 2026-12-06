@@ -1,5 +1,6 @@
 package com.example.drivesyncfix
 
+import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -26,11 +27,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Dashboard
 import androidx.compose.material.icons.outlined.Folder
-import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.ReceiptLong
 import androidx.compose.material.icons.rounded.Contrast
 import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.Folder
-import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.ReceiptLong
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.AlertDialog
@@ -93,14 +94,14 @@ import com.example.drivesyncfix.ui.components.OAuthSetupDialog
 import com.example.drivesyncfix.ui.components.ThemePickerDialog
 import com.example.drivesyncfix.ui.navigation.FolderDetailRoute
 import com.example.drivesyncfix.ui.navigation.FoldersRoute
-import com.example.drivesyncfix.ui.navigation.HistoryRoute
 import com.example.drivesyncfix.ui.navigation.SettingsRoute
 import com.example.drivesyncfix.ui.navigation.StatusRoute
+import com.example.drivesyncfix.ui.navigation.SyncLogsRoute
 import com.example.drivesyncfix.ui.screens.FolderDetailScreen
 import com.example.drivesyncfix.ui.screens.FoldersScreen
-import com.example.drivesyncfix.ui.screens.HistoryScreen
 import com.example.drivesyncfix.ui.screens.SettingsScreen
 import com.example.drivesyncfix.ui.screens.StatusScreen
+import com.example.drivesyncfix.ui.screens.SyncLogsScreen
 import com.example.drivesyncfix.ui.theme.SyncDriveTheme
 import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInStatusCodes
@@ -152,11 +153,14 @@ private fun SyncDriveAppRoot(
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val signedInEmail by viewModel.signedInEmail.collectAsStateWithLifecycle()
     val needsStoragePermission by viewModel.needsStoragePermission.collectAsStateWithLifecycle()
+    val isBatteryUnrestricted by viewModel.isBatteryUnrestricted.collectAsStateWithLifecycle()
+    val deviceStorage by viewModel.deviceStorage.collectAsStateWithLifecycle()
+    val driveQuotaState by viewModel.driveQuotaState.collectAsStateWithLifecycle()
     val syncState by viewModel.syncState.collectAsStateWithLifecycle()
     val pairs by viewModel.pairs.collectAsStateWithLifecycle()
     val filteredLogs by viewModel.filteredLogs.collectAsStateWithLifecycle()
-    val historyFilter by viewModel.historyFilter.collectAsStateWithLifecycle()
-    val historySearchQuery by viewModel.historySearchQuery.collectAsStateWithLifecycle()
+    val logFilter by viewModel.logFilter.collectAsStateWithLifecycle()
+    val logSearchQuery by viewModel.logSearchQuery.collectAsStateWithLifecycle()
     val failedFileCount by viewModel.failedFileCount.collectAsStateWithLifecycle()
 
     // Modal & dialog states
@@ -176,7 +180,7 @@ private fun SyncDriveAppRoot(
         viewModel.emitMessage("Copied $label")
     }
 
-    // Refresh account & storage permission whenever Activity resumes
+    // Refresh account, storage permission, battery optimization, and device storage on resume
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
@@ -258,7 +262,7 @@ private fun SyncDriveAppRoot(
         listOf(
             TopLevelTab(R.string.tab_status, StatusRoute, Icons.Rounded.Dashboard, Icons.Outlined.Dashboard, "nav_tab_status"),
             TopLevelTab(R.string.tab_folders, FoldersRoute, Icons.Rounded.Folder, Icons.Outlined.Folder, "nav_tab_folders"),
-            TopLevelTab(R.string.tab_history, HistoryRoute, Icons.Rounded.History, Icons.Outlined.History, "nav_tab_history")
+            TopLevelTab(R.string.tab_sync_logs, SyncLogsRoute, Icons.Rounded.ReceiptLong, Icons.Outlined.ReceiptLong, "nav_tab_sync_logs")
         )
     }
 
@@ -267,11 +271,11 @@ private fun SyncDriveAppRoot(
     val isTopLevelScreen = currentDestination == null ||
         currentDestination.hasRoute<StatusRoute>() ||
         currentDestination.hasRoute<FoldersRoute>() ||
-        currentDestination.hasRoute<HistoryRoute>()
+        currentDestination.hasRoute<SyncLogsRoute>()
 
     val subtitleText = when {
         currentDestination?.hasRoute<FoldersRoute>() == true -> "Synced Folder Pairs"
-        currentDestination?.hasRoute<HistoryRoute>() == true -> "Transfer & Activity History"
+        currentDestination?.hasRoute<SyncLogsRoute>() == true -> "Recent Sync Logs"
         else -> signedInEmail ?: stringResource(R.string.app_subtitle_default)
     }
 
@@ -408,6 +412,8 @@ private fun SyncDriveAppRoot(
                     StatusScreen(
                         signedInEmail = signedInEmail,
                         needsStoragePermission = needsStoragePermission,
+                        deviceStorage = deviceStorage,
+                        driveQuotaState = driveQuotaState,
                         syncState = syncState,
                         failedFileCount = failedFileCount,
                         settings = settings,
@@ -416,6 +422,7 @@ private fun SyncDriveAppRoot(
                         },
                         onSignOutConfirm = viewModel::signOut,
                         onGrantStorageClick = requestAllFilesAccess,
+                        onRefreshStorageClick = viewModel::refreshStorageTelemetry,
                         onSyncNowClick = { viewModel.triggerSyncNow() },
                         onCancelSyncClick = viewModel::cancelSync,
                         onRetryFailedClick = viewModel::retryFailedFiles,
@@ -446,24 +453,27 @@ private fun SyncDriveAppRoot(
                             viewModel.triggerSyncNow(targetPairId = pair.id)
                             navigateToTab(StatusRoute)
                         },
+                        onChangeSyncMode = { pair, mode ->
+                            viewModel.updatePairSyncMode(pair.id, mode)
+                        },
                         onRemovePairConfirmed = viewModel::removeSyncPair
                     )
                 }
 
-                composable<HistoryRoute> {
-                    HistoryScreen(
+                composable<SyncLogsRoute> {
+                    SyncLogsScreen(
                         logs = filteredLogs,
-                        selectedFilter = historyFilter,
-                        searchQuery = historySearchQuery,
+                        selectedFilter = logFilter,
+                        searchQuery = logSearchQuery,
                         failedFileCount = failedFileCount,
                         isSyncing = syncState.isSyncing,
-                        onFilterChange = viewModel::setHistoryFilter,
-                        onSearchQueryChange = viewModel::setHistorySearchQuery,
+                        onFilterChange = viewModel::setLogFilter,
+                        onSearchQueryChange = viewModel::setLogSearchQuery,
                         onRetryFailedClick = {
                             viewModel.retryFailedFiles()
                             navigateToTab(StatusRoute)
                         },
-                        onClearHistoryConfirmed = viewModel::clearHistory
+                        onClearLogsConfirmed = viewModel::clearHistory
                     )
                 }
 
@@ -502,16 +512,19 @@ private fun SyncDriveAppRoot(
                         settings = settings,
                         signedInEmail = signedInEmail,
                         isSyncing = syncState.isSyncing,
+                        isBatteryUnrestricted = isBatteryUnrestricted,
                         packageName = context.packageName,
                         sha1Fingerprint = appSigningSha1,
                         onBackClick = { navController.popBackStack() },
                         onThemeModeChange = viewModel::setThemeMode,
+                        onDefaultSyncModeChange = viewModel::setDefaultSyncMode,
                         onParallelUploadsChange = viewModel::setParallelUploads,
                         onAddExcludedDir = viewModel::addCustomExcludedDir,
                         onRemoveExcludedDir = viewModel::removeCustomExcludedDir,
                         onAddExcludedExtension = viewModel::addCustomExcludedExtension,
                         onRemoveExcludedExtension = viewModel::removeCustomExcludedExtension,
                         onResetCustomExclusions = viewModel::resetCustomExclusions,
+                        onOpenBatterySettings = { openBatteryOptimizationSettings(context) },
                         onForceFullResyncConfirmed = {
                             viewModel.triggerSyncNow(forceSync = true)
                         },
@@ -597,10 +610,11 @@ private fun SyncDriveAppRoot(
     pendingDriveDestinationFolder?.let { localFolder ->
         DriveDestinationDialog(
             localFolder = localFolder,
+            defaultSyncMode = settings.defaultSyncMode,
             onDismiss = { pendingDriveDestinationFolder = null },
-            onConfirm = { folder, driveId ->
+            onConfirm = { folder, driveId, syncMode ->
                 pendingDriveDestinationFolder = null
-                viewModel.addSyncPair(folder.path, driveId)
+                viewModel.addSyncPair(folder.path, driveId, syncMode)
             }
         )
     }
@@ -612,5 +626,33 @@ private fun SyncDriveAppRoot(
             onCopyText = copyToClipboard,
             onDismiss = { showOAuthSetupDialog = false }
         )
+    }
+}
+
+@SuppressLint("BatteryLife")
+private fun openBatteryOptimizationSettings(context: Context) {
+    val requestIntent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+        data = Uri.parse("package:${context.packageName}")
+    }
+    val launched = runCatching {
+        context.startActivity(requestIntent)
+        true
+    }.getOrDefault(false)
+
+    if (!launched) {
+        val fallbackLaunched = runCatching {
+            context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            true
+        }.getOrDefault(false)
+
+        if (!fallbackLaunched) {
+            runCatching {
+                context.startActivity(
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                        data = Uri.parse("package:${context.packageName}")
+                    }
+                )
+            }
+        }
     }
 }

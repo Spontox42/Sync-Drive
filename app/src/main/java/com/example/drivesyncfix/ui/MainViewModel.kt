@@ -1,8 +1,10 @@
 package com.example.drivesyncfix.ui
 
 import android.app.Application
+import android.content.Context
 import android.os.Build
 import android.os.Environment
+import android.os.PowerManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.work.Constraints
@@ -15,6 +17,7 @@ import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.workDataOf
 import com.example.drivesyncfix.AuthManager
+import com.example.drivesyncfix.DriveUploadManager
 import com.example.drivesyncfix.SyncDriveApp
 import com.example.drivesyncfix.SyncLog
 import com.example.drivesyncfix.SyncPair
@@ -22,8 +25,13 @@ import com.example.drivesyncfix.SyncWorker
 import com.example.drivesyncfix.data.SyncSettings
 import com.example.drivesyncfix.data.ThemeMode
 import com.example.drivesyncfix.domain.ActiveTransferSlot
+import com.example.drivesyncfix.domain.DeviceStorageProvider
+import com.example.drivesyncfix.domain.DriveQuotaState
 import com.example.drivesyncfix.domain.FormatUtils
+import com.example.drivesyncfix.domain.StorageUsageMetrics
+import com.example.drivesyncfix.domain.SyncMode
 import com.example.drivesyncfix.domain.TransferSlotParser
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -34,13 +42,25 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.TimeUnit
 
-enum class HistoryFilter(val label: String, val actionValue: String?) {
-    ALL("All Activity", null),
-    UPLOADED("Uploaded", "uploaded"),
-    SKIPPED("Up to date", "skipped"),
-    FAILED("Failed", "failed")
+enum class SyncLogFilter(val label: String) {
+    ALL("All Logs"),
+    UPLOADED("Uploaded"),
+    DOWNLOADED("Downloaded"),
+    MOVED("Moved"),
+    SKIPPED("Up to date"),
+    FAILED("Failed");
+
+    fun matches(action: String): Boolean = when (this) {
+        ALL -> true
+        UPLOADED -> action == "uploaded"
+        DOWNLOADED -> action == "downloaded"
+        MOVED -> action == "moved_to_drive" || action == "moved_to_local"
+        SKIPPED -> action == "skipped"
+        FAILED -> action == "failed"
+    }
 }
 
 enum class SyncPhase {
@@ -61,6 +81,8 @@ data class SyncWorkUiState(
     val done: Int = 0,
     val total: Int = 0,
     val uploaded: Int = 0,
+    val downloaded: Int = 0,
+    val moved: Int = 0,
     val skipped: Int = 0,
     val failed: Int = 0,
     val activeSlots: List<ActiveTransferSlot> = emptyList(),
@@ -68,6 +90,9 @@ data class SyncWorkUiState(
 ) {
     val isSyncing: Boolean
         get() = phase == SyncPhase.STARTING || phase == SyncPhase.SCANNING || phase == SyncPhase.SYNCING
+
+    val transferredCount: Int
+        get() = uploaded + downloaded + moved
 
     val progressFraction: Float
         get() = if (total > 0) (done.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
@@ -94,24 +119,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val failedFileCount: StateFlow<Int> = syncRepository.observeFailedCount()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
-    private val _historyFilter = MutableStateFlow(HistoryFilter.ALL)
-    val historyFilter: StateFlow<HistoryFilter> = _historyFilter.asStateFlow()
+    private val _logFilter = MutableStateFlow(SyncLogFilter.ALL)
+    val logFilter: StateFlow<SyncLogFilter> = _logFilter.asStateFlow()
 
-    private val _historySearchQuery = MutableStateFlow("")
-    val historySearchQuery: StateFlow<String> = _historySearchQuery.asStateFlow()
+    private val _logSearchQuery = MutableStateFlow("")
+    val logSearchQuery: StateFlow<String> = _logSearchQuery.asStateFlow()
 
     val filteredLogs: StateFlow<List<SyncLog>> = combine(
         allLogs,
-        historyFilter,
-        historySearchQuery
+        logFilter,
+        logSearchQuery
     ) { logs, filter, query ->
         val trimmed = query.trim()
         logs.filter { log ->
-            val matchesAction = filter.actionValue == null || log.action == filter.actionValue
+            val matchesAction = filter.matches(log.action)
             val matchesQuery = trimmed.isEmpty() ||
                 log.fileName.contains(trimmed, ignoreCase = true) ||
                 log.filePath.contains(trimmed, ignoreCase = true) ||
                 log.syncPairName.contains(trimmed, ignoreCase = true) ||
+                log.action.contains(trimmed, ignoreCase = true) ||
                 (log.errorMessage?.contains(trimmed, ignoreCase = true) == true)
             matchesAction && matchesQuery
         }
@@ -123,24 +149,83 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _needsStoragePermission = MutableStateFlow(false)
     val needsStoragePermission: StateFlow<Boolean> = _needsStoragePermission.asStateFlow()
 
+    private val _isBatteryUnrestricted = MutableStateFlow(false)
+    val isBatteryUnrestricted: StateFlow<Boolean> = _isBatteryUnrestricted.asStateFlow()
+
+    private val _deviceStorage = MutableStateFlow(StorageUsageMetrics(0L, 0L))
+    val deviceStorage: StateFlow<StorageUsageMetrics> = _deviceStorage.asStateFlow()
+
+    private val _driveQuotaState = MutableStateFlow<DriveQuotaState>(DriveQuotaState.SignedOut)
+    val driveQuotaState: StateFlow<DriveQuotaState> = _driveQuotaState.asStateFlow()
+
     private val _syncState = MutableStateFlow(SyncWorkUiState())
     val syncState: StateFlow<SyncWorkUiState> = _syncState.asStateFlow()
 
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val messages: SharedFlow<String> = _messages.asSharedFlow()
 
+    private var lastSucceededWorkId: String? = null
+
     init {
         refreshSystemState()
+        refreshStorageTelemetry()
         observeWorkState()
     }
 
     fun refreshSystemState() {
+        val previousEmail = _signedInEmail.value
         val account = AuthManager.getLastSignedInAccount(app)
-        _signedInEmail.value = account?.email
+        val newEmail = account?.email
+        _signedInEmail.value = newEmail
+
         _needsStoragePermission.value = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             !Environment.isExternalStorageManager()
         } else {
             false
+        }
+
+        refreshBatteryOptimizationState()
+
+        if (previousEmail != newEmail) {
+            refreshStorageTelemetry()
+        } else {
+            _deviceStorage.value = DeviceStorageProvider.readDeviceStorage()
+        }
+    }
+
+    fun refreshBatteryOptimizationState() {
+        val powerManager = app.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        _isBatteryUnrestricted.value = powerManager?.isIgnoringBatteryOptimizations(app.packageName) ?: false
+    }
+
+    fun refreshStorageTelemetry() {
+        _deviceStorage.value = DeviceStorageProvider.readDeviceStorage()
+
+        if (_signedInEmail.value == null) {
+            _driveQuotaState.value = DriveQuotaState.SignedOut
+            return
+        }
+
+        viewModelScope.launch {
+            if (_driveQuotaState.value !is DriveQuotaState.Loaded) {
+                _driveQuotaState.value = DriveQuotaState.Loading
+            }
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val manager = DriveUploadManager(app) {
+                        AuthManager.getFreshAccessToken(app)
+                    }
+                    manager.fetchStorageQuota()
+                }
+            }
+            _driveQuotaState.value = result.fold(
+                onSuccess = { loaded -> loaded },
+                onFailure = { err ->
+                    DriveQuotaState.Error(
+                        err.message?.take(64) ?: "Unable to fetch Drive quota"
+                    )
+                }
+            )
         }
     }
 
@@ -155,6 +240,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }.collect { workInfo ->
                 if (workInfo != null) {
                     _syncState.value = mapWorkInfoToUiState(workInfo)
+                    if (workInfo.state == WorkInfo.State.SUCCEEDED) {
+                        val workId = workInfo.id.toString()
+                        if (lastSucceededWorkId != workId) {
+                            lastSucceededWorkId = workId
+                            refreshStorageTelemetry()
+                        }
+                    }
                 }
             }
         }
@@ -174,6 +266,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val done = p.getInt(SyncWorker.KEY_FILES_DONE, 0)
                 val total = p.getInt(SyncWorker.KEY_FILES_TOTAL, 0)
                 val uploaded = p.getInt(SyncWorker.KEY_FILES_UPLOADED, 0)
+                val downloaded = p.getInt(SyncWorker.KEY_FILES_DOWNLOADED, 0)
+                val moved = p.getInt(SyncWorker.KEY_FILES_MOVED, 0)
                 val skipped = p.getInt(SyncWorker.KEY_FILES_SKIPPED, 0)
                 val failed = p.getInt(SyncWorker.KEY_FILES_FAILED, 0)
 
@@ -187,12 +281,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 when (status) {
                     SyncWorker.STATUS_SCANNING -> SyncWorkUiState(
                         phase = SyncPhase.SCANNING,
-                        statusLabel = "Checking with Drive…",
+                        statusLabel = "Comparing with Drive…",
                         progressSubtitle = if (total > 0) "$done of $total files verified" else "",
                         currentFile = currentFile,
                         done = done,
                         total = total,
                         uploaded = uploaded,
+                        downloaded = downloaded,
+                        moved = moved,
                         skipped = skipped,
                         failed = failed
                     )
@@ -209,6 +305,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             done = done,
                             total = total,
                             uploaded = uploaded,
+                            downloaded = downloaded,
+                            moved = moved,
                             skipped = skipped,
                             failed = failed,
                             activeSlots = slots
@@ -219,6 +317,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             WorkInfo.State.SUCCEEDED -> {
                 val out = workInfo.outputData
                 val uploaded = out.getInt(SyncWorker.KEY_FILES_UPLOADED, 0)
+                val downloaded = out.getInt(SyncWorker.KEY_FILES_DOWNLOADED, 0)
+                val moved = out.getInt(SyncWorker.KEY_FILES_MOVED, 0)
                 val skipped = out.getInt(SyncWorker.KEY_FILES_SKIPPED, 0)
                 val failed = out.getInt(SyncWorker.KEY_FILES_FAILED, 0)
                 val total = out.getInt(SyncWorker.KEY_FILES_TOTAL, 0)
@@ -229,6 +329,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     done = total,
                     total = total,
                     uploaded = uploaded,
+                    downloaded = downloaded,
+                    moved = moved,
                     skipped = skipped,
                     failed = failed
                 )
@@ -241,6 +343,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     statusLabel = "Sync Failed",
                     progressSubtitle = error,
                     uploaded = out.getInt(SyncWorker.KEY_FILES_UPLOADED, 0),
+                    downloaded = out.getInt(SyncWorker.KEY_FILES_DOWNLOADED, 0),
+                    moved = out.getInt(SyncWorker.KEY_FILES_MOVED, 0),
                     skipped = out.getInt(SyncWorker.KEY_FILES_SKIPPED, 0),
                     failed = out.getInt(SyncWorker.KEY_FILES_FAILED, 0),
                     errorMessage = error
@@ -257,18 +361,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun setHistoryFilter(filter: HistoryFilter) {
-        _historyFilter.value = filter
+    fun setLogFilter(filter: SyncLogFilter) {
+        _logFilter.value = filter
     }
 
-    fun setHistorySearchQuery(query: String) {
-        _historySearchQuery.value = query
+    fun setLogSearchQuery(query: String) {
+        _logSearchQuery.value = query
     }
 
-    fun addSyncPair(localPath: String, driveFolderId: String) {
+    fun addSyncPair(localPath: String, driveFolderId: String, syncMode: SyncMode = settings.value.defaultSyncMode) {
         viewModelScope.launch {
-            syncRepository.addPair(localPath, driveFolderId)
-            emitMessage("Added sync folder pair")
+            syncRepository.addPair(localPath, driveFolderId, syncMode)
+            emitMessage("Added folder pair (${syncMode.shortLabel})")
+        }
+    }
+
+    fun updatePairSyncMode(pairId: Long, syncMode: SyncMode) {
+        viewModelScope.launch {
+            syncRepository.updatePairSyncMode(pairId, syncMode)
+            emitMessage("Sync type set to ${syncMode.title}")
         }
     }
 
@@ -282,7 +393,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun clearHistory() {
         viewModelScope.launch {
             syncRepository.clearHistory()
-            emitMessage("Sync history cleared")
+            emitMessage("Sync logs cleared")
         }
     }
 
@@ -475,6 +586,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setParallelUploads(count: Int) {
         settingsRepository.setParallelUploads(count)
+    }
+
+    fun setDefaultSyncMode(mode: SyncMode) {
+        settingsRepository.setDefaultSyncMode(mode)
+        emitMessage("Default sync type set to ${mode.title}")
     }
 
     fun addCustomExcludedDir(rawDir: String) {

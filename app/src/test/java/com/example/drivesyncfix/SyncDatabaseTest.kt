@@ -178,4 +178,64 @@ class SyncDatabaseTest {
         logDao.clearAll()
         assertEquals(0, logDao.getRecent(10).size)
     }
+
+    @Test
+    fun `persists and updates per-pair sync mode in Room v5`() {
+        val pairId = pairDao.insert(
+            SyncPair(
+                localPath = "/storage/emulated/0/Downloads",
+                localDisplayName = "/storage/emulated/0/Downloads",
+                driveFolderId = "drive_dl",
+                driveFolderName = "drive_dl",
+                syncMode = com.example.drivesyncfix.domain.SyncMode.TWO_WAY.name
+            )
+        )
+
+        val inserted = pairDao.findById(pairId)
+        assertNotNull(inserted)
+        assertEquals(com.example.drivesyncfix.domain.SyncMode.TWO_WAY, inserted!!.resolvedSyncMode())
+
+        pairDao.updateSyncMode(pairId, com.example.drivesyncfix.domain.SyncMode.MOVE_TO_DRIVE.name)
+        val updated = pairDao.findById(pairId)
+        assertEquals(com.example.drivesyncfix.domain.SyncMode.MOVE_TO_DRIVE, updated!!.resolvedSyncMode())
+    }
+
+    @Test
+    fun `stores and queries downloaded and moved sync logs`() {
+        logDao.insert(
+            SyncLog(
+                timestamp = 5000L,
+                fileName = "report.pdf",
+                filePath = "/storage/emulated/0/Docs/report.pdf",
+                action = "downloaded",
+                fileSize = 2048L,
+                syncPairName = "Docs"
+            )
+        )
+        logDao.insert(
+            SyncLog(
+                timestamp = 6000L,
+                fileName = "clip.mp4",
+                filePath = "/storage/emulated/0/DCIM/clip.mp4",
+                action = "moved_to_drive",
+                fileSize = 8192L,
+                syncPairName = "DCIM"
+            )
+        )
+        logDao.insert(
+            SyncLog(
+                timestamp = 7000L,
+                fileName = "archive.zip",
+                filePath = "/storage/emulated/0/Downloads/archive.zip",
+                action = "moved_to_local",
+                fileSize = 4096L,
+                syncPairName = "Downloads"
+            )
+        )
+
+        assertEquals(1, logDao.getByAction("downloaded").size)
+        assertEquals(1, logDao.getByAction("moved_to_drive").size)
+        assertEquals(1, logDao.getByAction("moved_to_local").size)
+        assertEquals(3, logDao.getRecent(10).size)
+    }
 }

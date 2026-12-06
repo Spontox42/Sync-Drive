@@ -18,19 +18,26 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.clickable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.BatteryChargingFull
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FilterList
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.SyncProblem
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
@@ -66,7 +73,12 @@ import com.example.drivesyncfix.FileScanner
 import com.example.drivesyncfix.R
 import com.example.drivesyncfix.data.SyncSettings
 import com.example.drivesyncfix.data.ThemeMode
+import com.example.drivesyncfix.domain.SyncMode
+import com.example.drivesyncfix.ui.components.BatteryOptimizationInfoDialog
 import com.example.drivesyncfix.ui.components.ConfirmActionDialog
+import com.example.drivesyncfix.ui.components.SyncModePickerDialog
+import com.example.drivesyncfix.ui.components.syncModeIcon
+import com.example.drivesyncfix.ui.theme.LocalTelemetryColors
 import com.example.drivesyncfix.ui.theme.MonoMetricStyle
 import com.example.drivesyncfix.ui.theme.MonoPathStyle
 import kotlin.math.roundToInt
@@ -77,16 +89,19 @@ fun SettingsScreen(
     settings: SyncSettings,
     signedInEmail: String?,
     isSyncing: Boolean,
+    isBatteryUnrestricted: Boolean,
     packageName: String,
     sha1Fingerprint: String?,
     onBackClick: () -> Unit,
     onThemeModeChange: (ThemeMode) -> Unit,
+    onDefaultSyncModeChange: (SyncMode) -> Unit,
     onParallelUploadsChange: (Int) -> Unit,
     onAddExcludedDir: (String) -> Unit,
     onRemoveExcludedDir: (String) -> Unit,
     onAddExcludedExtension: (String) -> Unit,
     onRemoveExcludedExtension: (String) -> Unit,
     onResetCustomExclusions: () -> Unit,
+    onOpenBatterySettings: () -> Unit,
     onForceFullResyncConfirmed: () -> Unit,
     onSignOutConfirmed: () -> Unit,
     onCopyFingerprint: (String) -> Unit
@@ -94,6 +109,8 @@ fun SettingsScreen(
     var newDirInput by remember { mutableStateOf("") }
     var newExtInput by remember { mutableStateOf("") }
     var showBuiltInDefaults by remember { mutableStateOf(false) }
+    var showDefaultModePicker by remember { mutableStateOf(false) }
+    var showBatteryInfoDialog by remember { mutableStateOf(false) }
     var showForceResyncConfirm by remember { mutableStateOf(false) }
     var showSignOutConfirm by remember { mutableStateOf(false) }
 
@@ -164,6 +181,157 @@ fun SettingsScreen(
                                 )
                             }
                         }
+                    }
+                }
+            }
+
+            // 1.5 Default Sync Type Card
+            item(key = "default_sync_mode_card") {
+                TelemetryCard(modifier = Modifier.widthIn(max = 640.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.Sync,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Default Sync Type", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = "Pre-selected strategy for new folder pairs (customizable per pair)",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                        shape = MaterialTheme.shapes.small,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showDefaultModePicker = true }
+                            .testTag("settings_default_sync_mode_button")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = syncModeIcon(settings.defaultSyncMode),
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = settings.defaultSyncMode.title,
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                Text(
+                                    text = settings.defaultSyncMode.description,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.Rounded.ChevronRight,
+                                contentDescription = "Change default sync type",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 1.75 Background Sync & Battery Optimization Card
+            item(key = "battery_optimization_card") {
+                val telemetry = LocalTelemetryColors.current
+                TelemetryCard(modifier = Modifier.widthIn(max = 640.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.BatteryChargingFull,
+                            contentDescription = null,
+                            tint = if (isBatteryUnrestricted) telemetry.uploaded else telemetry.skipped
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Background Sync & Battery", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = "Keep WorkManager periodic syncs running reliably in Doze mode",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Surface(
+                        color = if (isBatteryUnrestricted) telemetry.uploadedContainer else telemetry.skippedContainer,
+                        shape = MaterialTheme.shapes.small,
+                        border = BorderStroke(
+                            1.dp,
+                            if (isBatteryUnrestricted) telemetry.uploaded.copy(alpha = 0.4f) else telemetry.warningBorder
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = if (isBatteryUnrestricted) Icons.Rounded.CheckCircle else Icons.Rounded.WarningAmber,
+                                contentDescription = null,
+                                tint = if (isBatteryUnrestricted) telemetry.uploaded else telemetry.skipped,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = if (isBatteryUnrestricted) {
+                                    "Unrestricted — Battery optimization is disabled for SyncDrive"
+                                } else {
+                                    "Optimized — Android may throttle periodic background sync"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    FilledTonalButton(
+                        onClick = { showBatteryInfoDialog = true },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("battery_optimization_info_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Info,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (isBatteryUnrestricted) {
+                                "Battery Optimization Guide"
+                            } else {
+                                "How to Disable Battery Optimization"
+                            }
+                        )
                     }
                 }
             }
@@ -535,10 +703,27 @@ fun SettingsScreen(
         }
     }
 
+    if (showDefaultModePicker) {
+        SyncModePickerDialog(
+            title = "Default Sync Type",
+            currentMode = settings.defaultSyncMode,
+            onDismiss = { showDefaultModePicker = false },
+            onSelectMode = onDefaultSyncModeChange
+        )
+    }
+
+    if (showBatteryInfoDialog) {
+        BatteryOptimizationInfoDialog(
+            isIgnoringOptimizations = isBatteryUnrestricted,
+            onOpenBatterySettings = onOpenBatterySettings,
+            onDismiss = { showBatteryInfoDialog = false }
+        )
+    }
+
     if (showForceResyncConfirm) {
         ConfirmActionDialog(
             title = "Start Force Full Re-Sync?",
-            message = "This bypasses Drive existence checks and re-uploads all files across your configured folder pairs. Use this only if you want to refresh Drive copies.",
+            message = "This bypasses Drive existence checks and re-syncs all files across your configured folder pairs. Use this only if you want to refresh copies.",
             confirmLabel = "Force Re-Sync",
             isDestructive = false,
             onDismiss = { showForceResyncConfirm = false },

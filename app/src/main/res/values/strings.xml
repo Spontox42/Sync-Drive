@@ -3,7 +3,7 @@
     <string name="app_subtitle_default">Google Drive Cloud Sync</string>
     <string name="tab_status">Status</string>
     <string name="tab_folders">Folders</string>
-    <string name="tab_history">History</string>
+    <string name="tab_sync_logs">Sync Logs</string>
     <string name="not_signed_in">Not signed in</string>
     <string name="sign_in">Sign In</string>
     <string name="sign_out">Sign Out</string>

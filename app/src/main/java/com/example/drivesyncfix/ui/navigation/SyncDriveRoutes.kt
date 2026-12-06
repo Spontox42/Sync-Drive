@@ -9,7 +9,7 @@ data object StatusRoute
 data object FoldersRoute
 
 @Serializable
-data object HistoryRoute
+data object SyncLogsRoute
 
 @Serializable
 data class FolderDetailRoute(

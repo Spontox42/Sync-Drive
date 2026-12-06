@@ -28,17 +28,29 @@ class SyncRepository(private val database: SyncDatabase) {
         database.syncPairDao().findById(pairId)
     }
 
-    suspend fun addPair(localPath: String, driveFolderId: String): Long =
+    suspend fun addPair(
+        localPath: String,
+        driveFolderId: String,
+        syncMode: com.example.drivesyncfix.domain.SyncMode = com.example.drivesyncfix.domain.SyncMode.TWO_WAY
+    ): Long =
         withContext(Dispatchers.IO) {
             database.syncPairDao().insert(
                 SyncPair(
                     localPath = localPath,
                     localDisplayName = localPath,
                     driveFolderId = driveFolderId,
-                    driveFolderName = driveFolderId
+                    driveFolderName = driveFolderId,
+                    syncMode = syncMode.name
                 )
             )
         }
+
+    suspend fun updatePairSyncMode(
+        pairId: Long,
+        syncMode: com.example.drivesyncfix.domain.SyncMode
+    ) = withContext(Dispatchers.IO) {
+        database.syncPairDao().updateSyncMode(pairId, syncMode.name)
+    }
 
     suspend fun removePair(pairId: Long) = withContext(Dispatchers.IO) {
         database.syncPairDao().delete(pairId)

@@ -69,11 +69,14 @@ import androidx.compose.ui.unit.dp
 import com.example.drivesyncfix.R
 import com.example.drivesyncfix.data.SyncSettings
 import com.example.drivesyncfix.domain.ActiveTransferSlot
+import com.example.drivesyncfix.domain.DriveQuotaState
 import com.example.drivesyncfix.domain.FormatUtils
+import com.example.drivesyncfix.domain.StorageUsageMetrics
 import com.example.drivesyncfix.ui.SyncPhase
 import com.example.drivesyncfix.ui.SyncWorkUiState
 import com.example.drivesyncfix.ui.components.ConfirmActionDialog
 import com.example.drivesyncfix.ui.components.IntervalPickerDialog
+import com.example.drivesyncfix.ui.components.StorageUsageDonutCard
 import com.example.drivesyncfix.ui.theme.LocalTelemetryColors
 import com.example.drivesyncfix.ui.theme.MonoMetricStyle
 
@@ -82,12 +85,15 @@ import com.example.drivesyncfix.ui.theme.MonoMetricStyle
 fun StatusScreen(
     signedInEmail: String?,
     needsStoragePermission: Boolean,
+    deviceStorage: StorageUsageMetrics,
+    driveQuotaState: DriveQuotaState,
     syncState: SyncWorkUiState,
     failedFileCount: Int,
     settings: SyncSettings,
     onSignInClick: () -> Unit,
     onSignOutConfirm: () -> Unit,
     onGrantStorageClick: () -> Unit,
+    onRefreshStorageClick: () -> Unit,
     onSyncNowClick: () -> Unit,
     onCancelSyncClick: () -> Unit,
     onRetryFailedClick: () -> Unit,
@@ -211,7 +217,18 @@ fun StatusScreen(
             }
         }
 
-        // 3. Live Sync Telemetry Card
+        // 3. Device vs Google Drive Storage Usage Donut Chart Card
+        item(key = "storage_donut_card") {
+            StorageUsageDonutCard(
+                deviceStorage = deviceStorage,
+                driveQuota = driveQuotaState,
+                onRefreshClick = onRefreshStorageClick,
+                onSignInClick = onSignInClick,
+                modifier = Modifier.widthIn(max = 640.dp)
+            )
+        }
+
+        // 4. Live Sync Telemetry Card
         item(key = "telemetry_card") {
             SyncTelemetryCard(
                 syncState = syncState,
@@ -222,7 +239,7 @@ fun StatusScreen(
             )
         }
 
-        // 4. Primary Sync Now / Cancel Action Button
+        // 5. Primary Sync Now / Cancel Action Button
         item(key = "primary_sync_button") {
             val isSyncing = syncState.isSyncing
             Button(
@@ -519,9 +536,13 @@ private fun SyncTelemetryCard(
         val showSummary = syncState.phase == SyncPhase.SYNCING ||
             syncState.phase == SyncPhase.SUCCEEDED ||
             (syncState.phase == SyncPhase.FAILED &&
-                (syncState.uploaded > 0 || syncState.skipped > 0 || syncState.failed > 0))
+                (syncState.transferredCount > 0 || syncState.skipped > 0 || syncState.failed > 0))
 
         AnimatedVisibility(visible = showSummary) {
+            val transferLabel = when {
+                syncState.downloaded > 0 || syncState.moved > 0 -> "${syncState.transferredCount} synced"
+                else -> "${syncState.uploaded} uploaded"
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -529,15 +550,15 @@ private fun SyncTelemetryCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 SummaryPill(
-                    icon = Icons.Rounded.CloudUpload,
-                    label = "${syncState.uploaded} uploaded",
+                    icon = Icons.Rounded.Sync,
+                    label = transferLabel,
                     tint = telemetry.uploaded,
                     container = telemetry.uploadedContainer,
                     modifier = Modifier.weight(1f)
                 )
                 SummaryPill(
                     icon = Icons.Rounded.SkipNext,
-                    label = "${syncState.skipped} synced",
+                    label = "${syncState.skipped} current",
                     tint = telemetry.skipped,
                     container = telemetry.skippedContainer,
                     modifier = Modifier.weight(1f)

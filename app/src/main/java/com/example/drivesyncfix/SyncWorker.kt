@@ -11,26 +11,26 @@ import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import com.example.drivesyncfix.data.SyncSettings
 import com.example.drivesyncfix.data.SyncSettingsRepository
+import com.example.drivesyncfix.domain.LocalFileSnapshot
+import com.example.drivesyncfix.domain.RemoteFileSnapshot
+import com.example.drivesyncfix.domain.SyncActionDecision
+import com.example.drivesyncfix.domain.SyncConflictResolver
+import com.example.drivesyncfix.domain.SyncMode
 import com.example.drivesyncfix.domain.TransferSlotParser
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Sync engine modelled on the reference DriveSync app (com.ttxapps.drivesync):
- *
- *   1. SCAN local files
- *   2. BATCH-VERIFY Drive folder contents (folder-by-folder in memory, takes seconds for 84K files)
- *   3. SIMULTANEOUS UPLOADS — 4 concurrent upload workers
- *       - Live active slots (slot 0..3) with real-time byte progress visible on UI
- *       - Automatic exponential backoff on 403 (Rate Limits) and 429 (Too Many Requests)
- *       - Automatic token refresh on 401 Unauthorized
- *       - Direct upload for small files (<5MB), chunked resumable upload for large files (no size limit)
- *   4. FAST RE-SYNC & RETRY:
- *       - Dedicated retry mode (KEY_RETRY_FAILED_ONLY) to retry only failed files in seconds
- *       - Completed files saved immediately to SQLite so re-sync skips them instantly
+ * Multi-mode parallel Google Drive sync engine supporting:
+ *   - TWO_WAY (newest modified time wins conflicts)
+ *   - UPLOAD_ONLY (device -> Drive, keep local)
+ *   - DOWNLOAD_ONLY (Drive -> device, keep on Drive)
+ *   - MOVE_TO_DRIVE (upload & delete local after verified Drive ID)
+ *   - MOVE_TO_LOCAL (atomic download & trash Drive copy after verification)
  */
 class SyncWorker(
     context: Context,
@@ -51,6 +51,8 @@ class SyncWorker(
         const val KEY_FILES_DONE = "files_done"
         const val KEY_FILES_TOTAL = "files_total"
         const val KEY_FILES_UPLOADED = "files_uploaded"
+        const val KEY_FILES_DOWNLOADED = "files_downloaded"
+        const val KEY_FILES_MOVED = "files_moved"
         const val KEY_FILES_SKIPPED = "files_skipped"
         const val KEY_FILES_FAILED = "files_failed"
         const val KEY_FORCE_SYNC = "force_sync"
@@ -83,11 +85,21 @@ class SyncWorker(
 
     data class ActiveTransfer(
         val fileName: String,
-        @Volatile var bytesUploaded: Long,
+        @Volatile var bytesTransferred: Long,
         val totalBytes: Long
     )
 
+    private data class TransferTask(
+        val decision: SyncActionDecision,
+        val pair: SyncPair,
+        val relativePath: String,
+        val localFile: File,
+        val remoteFile: RemoteDriveFile?
+    )
+
     private val atomicUploaded = AtomicInteger(0)
+    private val atomicDownloaded = AtomicInteger(0)
+    private val atomicMoved = AtomicInteger(0)
     private val atomicSkipped = AtomicInteger(0)
     private val atomicFailed = AtomicInteger(0)
     private val activeSlots = ConcurrentHashMap<Int, ActiveTransfer>()
@@ -102,10 +114,7 @@ class SyncWorker(
                 currentFile = "Error: ${e.message}",
                 currentPair = "",
                 done = 0,
-                total = 0,
-                uploaded = 0,
-                skipped = 0,
-                failed = 0
+                total = 0
             )
             Result.failure(
                 Data.Builder()
@@ -115,17 +124,6 @@ class SyncWorker(
             )
         }
     }
-
-    private data class FileItem(
-        val scanned: FileScanner.ScannedFile,
-        val pair: SyncPair
-    )
-
-    private data class UploadTask(
-        val scanned: FileScanner.ScannedFile,
-        val pair: SyncPair,
-        val driveFolderId: String
-    )
 
     private suspend fun doSyncWork(): Result {
         safeSetForeground("Starting sync…")
@@ -154,7 +152,7 @@ class SyncWorker(
             } else {
                 "No sync folders configured"
             }
-            reportProgress(STATUS_FAILED, message, "", 0, 0, 0, 0, 0)
+            reportProgress(STATUS_FAILED, message, "", 0, 0)
             return Result.failure(
                 Data.Builder()
                     .putString(KEY_STATUS, STATUS_FAILED)
@@ -163,9 +161,11 @@ class SyncWorker(
             )
         }
 
+        val excludedDirs = settingsRepo.effectiveExcludedDirs(currentSettings)
+        val excludedExts = settingsRepo.effectiveExcludedExtensions(currentSettings)
         val scanner = FileScanner(
-            excludedDirNames = settingsRepo.effectiveExcludedDirs(currentSettings),
-            excludedExtensions = settingsRepo.effectiveExcludedExtensions(currentSettings)
+            excludedDirNames = excludedDirs,
+            excludedExtensions = excludedExts
         )
         val uploadManager = DriveUploadManager(applicationContext) {
             AuthManager.getFreshAccessToken(applicationContext)
@@ -177,182 +177,240 @@ class SyncWorker(
         }
 
         val retryFailedOnly = inputData.getBoolean(KEY_RETRY_FAILED_ONLY, false)
-        val filesToUpload = mutableListOf<UploadTask>()
-        val totalFiles: Int
+        val forceSync = inputData.getBoolean(KEY_FORCE_SYNC, false)
+        val tasks = mutableListOf<TransferTask>()
+        var totalItemsConsidered = 0
 
         if (retryFailedOnly) {
-            // ═══════ Retry Failed Files Mode ═══════
-            reportProgress(STATUS_SCANNING, "Loading failed files to retry…", "", 0, 0, 0, 0, 0)
+            reportProgress(STATUS_SCANNING, "Loading failed files to retry…", "", 0, 0)
             val failedLogs = logDao.getFailedFiles()
 
             if (failedLogs.isEmpty()) {
-                reportProgress(STATUS_COMPLETE, "No failed files to retry", "", 0, 0, 0, 0, 0)
+                reportProgress(STATUS_COMPLETE, "No failed files to retry", "", 0, 0)
                 return Result.success(buildOutputData(0))
             }
+
+            // Cache remote listings lazily only if a failed item needs Drive lookup
+            val remoteCacheByPair = mutableMapOf<Long, Map<String, RemoteDriveFile>>()
 
             for (log in failedLogs) {
                 val file = File(log.filePath)
-                if (!file.exists() || !file.canRead()) continue
                 val matchingPair = pairs.find { file.path.startsWith(it.localPath) } ?: pairs.first()
-                val relativePath = file.toRelativeString(File(matchingPair.localPath))
-                val targetFolderId = pairResolvers[matchingPair.id]!!.resolveFolderFor(relativePath)
-                filesToUpload.add(
-                    UploadTask(
-                        scanned = FileScanner.ScannedFile(file, relativePath),
-                        pair = matchingPair,
-                        driveFolderId = targetFolderId
+                val localRoot = File(matchingPair.localPath)
+                val relativePath = runCatching {
+                    file.toRelativeString(localRoot).replace('\\', '/')
+                }.getOrDefault(file.name)
+                val mode = matchingPair.resolvedSyncMode()
+
+                if (file.exists() && file.canRead() && mode.uploadsToDrive) {
+                    val decision = if (mode == SyncMode.MOVE_TO_DRIVE) {
+                        SyncActionDecision.UPLOAD_AND_DELETE_LOCAL
+                    } else {
+                        SyncActionDecision.UPLOAD_NEW
+                    }
+                    tasks.add(
+                        TransferTask(
+                            decision = decision,
+                            pair = matchingPair,
+                            relativePath = relativePath,
+                            localFile = file,
+                            remoteFile = null
+                        )
                     )
-                )
+                } else if (mode.downloadsFromDrive) {
+                    val remoteMap = remoteCacheByPair.getOrPut(matchingPair.id) {
+                        pairResolvers[matchingPair.id]!!.listAllFilesRecursively(
+                            excludedDirNames = excludedDirs,
+                            excludedExtensions = excludedExts
+                        ).associateBy { it.relativePath.replace('\\', '/') }
+                    }
+                    val remote = remoteMap[relativePath]
+                    if (remote != null) {
+                        val decision = if (mode == SyncMode.MOVE_TO_LOCAL) {
+                            SyncActionDecision.DOWNLOAD_AND_TRASH_REMOTE
+                        } else {
+                            SyncActionDecision.DOWNLOAD_NEW
+                        }
+                        tasks.add(
+                            TransferTask(
+                                decision = decision,
+                                pair = matchingPair,
+                                relativePath = relativePath,
+                                localFile = file,
+                                remoteFile = remote
+                            )
+                        )
+                    }
+                }
             }
 
-            totalFiles = filesToUpload.size
-            if (totalFiles == 0) {
-                reportProgress(STATUS_COMPLETE, "Failed files no longer exist on device", "", 0, 0, 0, 0, 0)
+            totalItemsConsidered = tasks.size
+            if (totalItemsConsidered == 0) {
+                reportProgress(STATUS_COMPLETE, "Failed files no longer available to retry", "", 0, 0)
                 return Result.success(buildOutputData(0))
             }
         } else {
-            // ═══════ Normal Mode: Fast local scan ═══════
-            reportProgress(STATUS_SCANNING, "Scanning device for files…", "", 0, 0, 0, 0, 0)
-            safeSetForeground("Scanning device for files…")
+            // ═══════ Phase 1 & 2: Scan local + Drive and compute sync plan per pair ═══════
+            reportProgress(STATUS_SCANNING, "Scanning folders and comparing with Drive…", "", 0, 0)
+            safeSetForeground("Scanning folders and Google Drive…")
 
-            val allFiles = mutableListOf<FileItem>()
-            for (pair in pairs) {
-                val localRoot = File(pair.localPath)
-                if (!localRoot.exists()) continue
-                val files = scanner.scan(localRoot)
-                for (scanned in files) {
-                    allFiles.add(FileItem(scanned, pair))
-                }
-            }
-
-            totalFiles = allFiles.size
-            if (totalFiles == 0) {
-                reportProgress(STATUS_COMPLETE, "No files to sync", "", 0, 0, 0, 0, 0)
-                return Result.success(buildOutputData(0))
-            }
-
-            // ═══════ Batch Drive check folder-by-folder ═══════
-            val forceSync = inputData.getBoolean(KEY_FORCE_SYNC, false)
-
-            val groupedByFolder = allFiles.groupBy { item ->
-                val parentRel = File(item.scanned.relativePath).parent ?: ""
-                Pair(item.pair.id, parentRel)
-            }
-
-            val totalFolders = groupedByFolder.size
-            var foldersProcessed = 0
-
-            reportProgress(
-                STATUS_SCANNING,
-                "Verifying $totalFiles files with Drive across $totalFolders folders…",
-                "", 0, totalFiles, 0, 0, 0
-            )
-            safeSetForeground("Verifying with Google Drive…")
-
-            for ((key, itemsInFolder) in groupedByFolder) {
+            val now = System.currentTimeMillis()
+            for ((index, pair) in pairs.withIndex()) {
                 if (isStopped) break
-
-                val pairId = key.first
-                val relFolder = key.second
-                val pair = itemsInFolder.first().pair
-                val resolver = pairResolvers[pairId]!!
-
-                val targetFolderId = if (relFolder.isEmpty()) {
-                    pair.driveFolderId
-                } else {
-                    resolver.resolvePath(relFolder)
+                val mode = pair.resolvedSyncMode()
+                val localRoot = File(pair.localPath)
+                if (!localRoot.exists() && mode.downloadsFromDrive) {
+                    localRoot.mkdirs()
                 }
 
-                val driveFolderFiles = if (forceSync) {
+                reportProgress(
+                    STATUS_SCANNING,
+                    "Comparing ${pair.localDisplayName} (${mode.shortLabel})…",
+                    pair.localDisplayName,
+                    atomicSkipped.get(),
+                    totalItemsConsidered
+                )
+
+                val localMap = if (localRoot.exists()) {
+                    scanner.scan(localRoot).associateBy { it.relativePath.replace('\\', '/') }
+                } else {
                     emptyMap()
-                } else {
-                    resolver.getFolderContents(targetFolderId)
                 }
 
-                val verifiedInFolder = mutableListOf<SyncedFile>()
-                val now = System.currentTimeMillis()
-
-                for (item in itemsInFolder) {
-                    val file = item.scanned.file
-                    val driveKey = "${file.name}|${file.length()}"
-                    val existingDriveId = driveFolderFiles[driveKey]
-
-                    if (existingDriveId != null && !forceSync) {
-                        atomicSkipped.incrementAndGet()
-                        verifiedInFolder.add(
-                            SyncedFile(
-                                localPath = file.path,
-                                driveFileId = existingDriveId,
-                                driveFolderId = targetFolderId,
-                                size = file.length(),
-                                lastModified = file.lastModified(),
-                                syncedAt = now
-                            )
-                        )
-                    } else {
-                        filesToUpload.add(UploadTask(item.scanned, pair, targetFolderId))
+                val resolver = pairResolvers[pair.id]!!
+                val remoteList = resolver.listAllFilesRecursively(
+                    excludedDirNames = excludedDirs,
+                    excludedExtensions = excludedExts
+                )
+                // If Drive has duplicate names in the same folder, pick the most recently modified copy
+                val remoteMap = mutableMapOf<String, RemoteDriveFile>()
+                for (remote in remoteList) {
+                    val key = remote.relativePath.replace('\\', '/')
+                    val existing = remoteMap[key]
+                    if (existing == null || remote.modifiedTimeMs > existing.modifiedTimeMs) {
+                        remoteMap[key] = remote
                     }
                 }
 
-                if (verifiedInFolder.isNotEmpty()) {
-                    syncedDao.upsertAll(verifiedInFolder)
+                val allRelPaths = (localMap.keys + remoteMap.keys).sorted()
+                totalItemsConsidered += allRelPaths.size
+
+                val verifiedInPair = mutableListOf<SyncedFile>()
+
+                for (relPath in allRelPaths) {
+                    val localScanned = localMap[relPath]
+                    val remoteFile = remoteMap[relPath]
+
+                    val localSnap = localScanned?.let {
+                        LocalFileSnapshot(
+                            size = it.file.length(),
+                            lastModifiedMs = it.file.lastModified()
+                        )
+                    }
+                    val remoteSnap = remoteFile?.let {
+                        RemoteFileSnapshot(
+                            driveFileId = it.id,
+                            size = it.size,
+                            modifiedTimeMs = it.modifiedTimeMs
+                        )
+                    }
+
+                    val decision = SyncConflictResolver.decide(
+                        mode = mode,
+                        local = localSnap,
+                        remote = remoteSnap,
+                        forceSync = forceSync
+                    )
+
+                    if (decision == SyncActionDecision.SKIP) {
+                        atomicSkipped.incrementAndGet()
+                        if (localScanned != null && remoteFile != null) {
+                            verifiedInPair.add(
+                                SyncedFile(
+                                    localPath = localScanned.file.path,
+                                    driveFileId = remoteFile.id,
+                                    driveFolderId = remoteFile.parentFolderId,
+                                    size = localScanned.file.length(),
+                                    lastModified = localScanned.file.lastModified(),
+                                    syncedAt = now
+                                )
+                            )
+                        }
+                    } else {
+                        val localFile = localScanned?.file ?: File(localRoot, relPath)
+                        tasks.add(
+                            TransferTask(
+                                decision = decision,
+                                pair = pair,
+                                relativePath = relPath,
+                                localFile = localFile,
+                                remoteFile = remoteFile
+                            )
+                        )
+                    }
                 }
 
-                foldersProcessed++
+                if (verifiedInPair.isNotEmpty()) {
+                    syncedDao.upsertAll(verifiedInPair)
+                }
+
                 val skippedSoFar = atomicSkipped.get()
                 reportProgress(
                     STATUS_SCANNING,
-                    "Checked $foldersProcessed/$totalFolders folders ($skippedSoFar on Drive, ${filesToUpload.size} to upload)",
+                    "Checked ${index + 1}/${pairs.size} pairs ($skippedSoFar up to date, ${tasks.size} queued)",
                     pair.localDisplayName,
                     skippedSoFar,
-                    totalFiles,
-                    0,
-                    skippedSoFar,
-                    0
+                    totalItemsConsidered
                 )
             }
 
-            val totalSkipped = atomicSkipped.get()
-            android.util.Log.d("SyncWorker", "Pre-check done: $totalSkipped already on Drive, ${filesToUpload.size} to upload")
+            if (totalItemsConsidered == 0) {
+                reportProgress(STATUS_COMPLETE, "No files to sync", "", 0, 0)
+                return Result.success(buildOutputData(0))
+            }
 
-            if (filesToUpload.isEmpty()) {
-                reportProgress(STATUS_COMPLETE, "All $totalFiles files up to date on Drive", "", totalFiles, totalFiles, 0, totalSkipped, 0)
-                safeSetForeground("All $totalFiles files up to date")
-                notifySyncComplete("SyncDrive", "All $totalFiles files are up to date on Drive ✓")
-                return Result.success(buildOutputData(totalFiles))
+            if (tasks.isEmpty()) {
+                val totalSkipped = atomicSkipped.get()
+                reportProgress(
+                    STATUS_COMPLETE,
+                    "All $totalItemsConsidered files up to date",
+                    "",
+                    totalItemsConsidered,
+                    totalItemsConsidered
+                )
+                safeSetForeground("All $totalItemsConsidered files up to date")
+                notifySyncComplete("SyncDrive", "All $totalItemsConsidered files are up to date ($totalSkipped skipped)")
+                return Result.success(buildOutputData(totalItemsConsidered))
             }
         }
 
-        // ═══════ Phase 3: Simultaneous parallel uploads ═══════
-        val toUploadCount = filesToUpload.size
+        // ═══════ Phase 3: Parallel multi-mode transfer execution ═══════
+        val toTransferCount = tasks.size
         val alreadySkipped = atomicSkipped.get()
         reportProgress(
             STATUS_SYNCING,
-            "Uploading $toUploadCount files ($parallelWorkers simultaneous)…",
+            "Syncing $toTransferCount files ($parallelWorkers workers)…",
             "",
             alreadySkipped,
-            totalFiles,
-            0,
-            alreadySkipped,
-            0
+            totalItemsConsidered
         )
-        safeSetForeground("Uploading $toUploadCount files ($parallelWorkers parallel)…")
+        safeSetForeground("Syncing $toTransferCount files ($parallelWorkers parallel)…")
 
-        val uploadChannel = Channel<UploadTask>(Channel.UNLIMITED)
-        for (task in filesToUpload) {
-            uploadChannel.send(task)
+        val taskChannel = Channel<TransferTask>(Channel.UNLIMITED)
+        for (task in tasks) {
+            taskChannel.send(task)
         }
-        uploadChannel.close()
+        taskChannel.close()
 
         val lastProgressBroadcast = AtomicInteger(0)
 
-        suspend fun broadcastUploadProgress(force: Boolean = false) {
-            val uploaded = atomicUploaded.get()
+        suspend fun broadcastProgress(force: Boolean = false) {
+            val transferred = atomicUploaded.get() + atomicDownloaded.get() + atomicMoved.get()
             val skipped = atomicSkipped.get()
             val failed = atomicFailed.get()
-            val done = skipped + uploaded + failed
+            val done = skipped + transferred + failed
 
-            val currentCounter = uploaded + failed
+            val currentCounter = transferred + failed
             if (!force && currentCounter == lastProgressBroadcast.get() && activeSlots.isEmpty()) {
                 return
             }
@@ -360,84 +418,82 @@ class SyncWorker(
 
             reportProgressWithSlots(
                 status = STATUS_SYNCING,
-                currentFile = "Uploading $uploaded of $toUploadCount files (${activeSlots.size} active)",
+                currentFile = "Synced $transferred of $toTransferCount files (${activeSlots.size} active)",
                 currentPair = "",
                 done = done,
-                total = totalFiles,
-                uploaded = uploaded,
-                skipped = skipped,
-                failed = failed
+                total = totalItemsConsidered
             )
         }
 
         coroutineScope {
             val workers = List(parallelWorkers) { slotIndex ->
                 launch(Dispatchers.IO) {
-                    for (task in uploadChannel) {
+                    for (task in taskChannel) {
                         if (isStopped) break
 
-                        val file = task.scanned.file
+                        val expectedBytes = when (task.decision) {
+                            SyncActionDecision.DOWNLOAD_NEW,
+                            SyncActionDecision.DOWNLOAD_UPDATE,
+                            SyncActionDecision.DOWNLOAD_AND_TRASH_REMOTE,
+                            SyncActionDecision.TRASH_REMOTE_ALREADY_ON_LOCAL ->
+                                task.remoteFile?.size ?: 0L
+                            else -> task.localFile.length()
+                        }
+
+                        val transferLabel = when (task.decision) {
+                            SyncActionDecision.DOWNLOAD_NEW,
+                            SyncActionDecision.DOWNLOAD_UPDATE -> "↓ ${task.localFile.name}"
+                            SyncActionDecision.DOWNLOAD_AND_TRASH_REMOTE,
+                            SyncActionDecision.TRASH_REMOTE_ALREADY_ON_LOCAL -> "⇄↓ ${task.localFile.name}"
+                            SyncActionDecision.UPLOAD_AND_DELETE_LOCAL,
+                            SyncActionDecision.DELETE_LOCAL_ALREADY_ON_DRIVE -> "⇄↑ ${task.localFile.name}"
+                            else -> "↑ ${task.localFile.name}"
+                        }
+
                         val transfer = ActiveTransfer(
-                            fileName = file.name,
-                            bytesUploaded = 0L,
-                            totalBytes = file.length()
+                            fileName = transferLabel,
+                            bytesTransferred = 0L,
+                            totalBytes = expectedBytes
                         )
                         activeSlots[slotIndex] = transfer
-                        broadcastUploadProgress(force = true)
+                        broadcastProgress(force = true)
 
                         try {
+                            val resolver = pairResolvers[task.pair.id]!!
                             var lastChunkTime = 0L
-                            val fileId = uploadManager.uploadFile(file, task.driveFolderId) { bytesUploaded, totalBytes ->
-                                transfer.bytesUploaded = bytesUploaded
+                            val progressCallback: (Long, Long) -> Unit = { bytesDone, _ ->
+                                transfer.bytesTransferred = bytesDone
                                 val now = System.currentTimeMillis()
                                 if (now - lastChunkTime > 250) {
                                     lastChunkTime = now
-                                    runBlocking { broadcastUploadProgress(force = true) }
+                                    runBlocking { broadcastProgress(force = true) }
                                 }
                             }
 
-                            // Upload succeeded
-                            syncedDao.upsert(
-                                SyncedFile(
-                                    localPath = file.path,
-                                    driveFileId = fileId,
-                                    driveFolderId = task.driveFolderId,
-                                    size = file.length(),
-                                    lastModified = file.lastModified(),
-                                    syncedAt = System.currentTimeMillis()
-                                )
-                            )
-                            pairResolvers[task.pair.id]?.addToCache(task.driveFolderId, file.name, file.length(), fileId)
-                            atomicUploaded.incrementAndGet()
-
-                            // Remove from failed list if this was a retry
-                            logDao.removeFailed(file.path)
-
-                            logDao.insert(
-                                SyncLog(
-                                    fileName = file.name,
-                                    filePath = file.path,
-                                    action = "uploaded",
-                                    fileSize = file.length(),
-                                    syncPairName = task.pair.localDisplayName
-                                )
+                            executeTask(
+                                task = task,
+                                resolver = resolver,
+                                uploadManager = uploadManager,
+                                syncedDao = syncedDao,
+                                logDao = logDao,
+                                progressCallback = progressCallback
                             )
                         } catch (e: Exception) {
                             atomicFailed.incrementAndGet()
-                            android.util.Log.e("SyncWorker", "Upload failed for ${file.path}", e)
+                            android.util.Log.e("SyncWorker", "Transfer failed (${task.decision}) for ${task.localFile.path}", e)
                             logDao.insert(
                                 SyncLog(
-                                    fileName = file.name,
-                                    filePath = file.path,
+                                    fileName = task.localFile.name,
+                                    filePath = task.localFile.path,
                                     action = "failed",
-                                    fileSize = file.length(),
-                                    errorMessage = e.message,
+                                    fileSize = expectedBytes,
+                                    errorMessage = e.message ?: "Transfer failed",
                                     syncPairName = task.pair.localDisplayName
                                 )
                             )
                         } finally {
                             activeSlots.remove(slotIndex)
-                            broadcastUploadProgress(force = true)
+                            broadcastProgress(force = true)
                         }
                     }
                 }
@@ -447,6 +503,8 @@ class SyncWorker(
 
         // ═══════ Done ═══════
         val finalUploaded = atomicUploaded.get()
+        val finalDownloaded = atomicDownloaded.get()
+        val finalMoved = atomicMoved.get()
         val finalSkipped = atomicSkipped.get()
         val finalFailed = atomicFailed.get()
 
@@ -454,35 +512,251 @@ class SyncWorker(
             STATUS_COMPLETE,
             "Sync complete",
             "",
-            totalFiles,
-            totalFiles,
-            finalUploaded,
-            finalSkipped,
-            finalFailed
-        )
-        safeSetForeground("Done: $finalUploaded ↑  $finalSkipped ⊘  $finalFailed ✕")
-        notifySyncComplete(
-            "SyncDrive",
-            "Sync complete: $finalUploaded uploaded, $finalSkipped skipped, $finalFailed failed"
+            totalItemsConsidered,
+            totalItemsConsidered
         )
 
-        // Clean old logs
-        logDao.deleteOlderThan(System.currentTimeMillis() - 7 * 24 * 60 * 60 * 1000L)
+        val summaryParts = buildList {
+            if (finalUploaded > 0) add("$finalUploaded uploaded")
+            if (finalDownloaded > 0) add("$finalDownloaded downloaded")
+            if (finalMoved > 0) add("$finalMoved moved")
+            add("$finalSkipped skipped")
+            if (finalFailed > 0) add("$finalFailed failed")
+        }.joinToString(", ")
 
-        return Result.success(buildOutputData(totalFiles))
+        safeSetForeground("Done: $summaryParts")
+        notifySyncComplete("SyncDrive", "Sync complete: $summaryParts")
+
+        // Clean logs older than 14 days
+        logDao.deleteOlderThan(System.currentTimeMillis() - 14L * 24 * 60 * 60 * 1000L)
+
+        return Result.success(buildOutputData(totalItemsConsidered))
+    }
+
+    private fun executeTask(
+        task: TransferTask,
+        resolver: DriveFolderResolver,
+        uploadManager: DriveUploadManager,
+        syncedDao: SyncedFileDao,
+        logDao: SyncLogDao,
+        progressCallback: (Long, Long) -> Unit
+    ) {
+        val file = task.localFile
+        val now = System.currentTimeMillis()
+
+        when (task.decision) {
+            SyncActionDecision.UPLOAD_NEW -> {
+                val folderId = resolver.resolveFolderFor(task.relativePath)
+                val fileSize = file.length()
+                val fileId = uploadManager.uploadFile(file, folderId, progressCallback)
+                syncedDao.upsert(
+                    SyncedFile(
+                        localPath = file.path,
+                        driveFileId = fileId,
+                        driveFolderId = folderId,
+                        size = fileSize,
+                        lastModified = file.lastModified(),
+                        syncedAt = now
+                    )
+                )
+                resolver.addToCache(folderId, file.name, fileSize, fileId)
+                atomicUploaded.incrementAndGet()
+                logDao.removeFailed(file.path)
+                logDao.insert(
+                    SyncLog(
+                        fileName = file.name,
+                        filePath = file.path,
+                        action = "uploaded",
+                        fileSize = fileSize,
+                        syncPairName = task.pair.localDisplayName
+                    )
+                )
+            }
+
+            SyncActionDecision.UPLOAD_UPDATE -> {
+                val existingId = task.remoteFile?.id
+                val folderId = task.remoteFile?.parentFolderId ?: resolver.resolveFolderFor(task.relativePath)
+                val fileSize = file.length()
+                val fileId = if (existingId != null) {
+                    uploadManager.updateFile(existingId, file, progressCallback)
+                } else {
+                    uploadManager.uploadFile(file, folderId, progressCallback)
+                }
+                syncedDao.upsert(
+                    SyncedFile(
+                        localPath = file.path,
+                        driveFileId = fileId,
+                        driveFolderId = folderId,
+                        size = fileSize,
+                        lastModified = file.lastModified(),
+                        syncedAt = now
+                    )
+                )
+                resolver.addToCache(folderId, file.name, fileSize, fileId)
+                atomicUploaded.incrementAndGet()
+                logDao.removeFailed(file.path)
+                logDao.insert(
+                    SyncLog(
+                        fileName = file.name,
+                        filePath = file.path,
+                        action = "uploaded",
+                        fileSize = fileSize,
+                        syncPairName = task.pair.localDisplayName
+                    )
+                )
+            }
+
+            SyncActionDecision.UPLOAD_AND_DELETE_LOCAL -> {
+                val existingId = task.remoteFile?.id
+                val folderId = task.remoteFile?.parentFolderId ?: resolver.resolveFolderFor(task.relativePath)
+                val fileSize = file.length()
+                val fileId = if (existingId != null) {
+                    uploadManager.updateFile(existingId, file, progressCallback)
+                } else {
+                    uploadManager.uploadFile(file, folderId, progressCallback)
+                }
+                if (fileId.isBlank()) {
+                    throw IOException("Drive did not return a verified file ID before deleting local copy")
+                }
+                resolver.addToCache(folderId, file.name, fileSize, fileId)
+                if (file.exists() && !file.delete()) {
+                    throw IOException("Uploaded to Drive, but failed to delete local file: ${file.name}")
+                }
+                syncedDao.delete(file.path)
+                atomicMoved.incrementAndGet()
+                logDao.removeFailed(file.path)
+                logDao.insert(
+                    SyncLog(
+                        fileName = file.name,
+                        filePath = file.path,
+                        action = "moved_to_drive",
+                        fileSize = fileSize,
+                        syncPairName = task.pair.localDisplayName
+                    )
+                )
+            }
+
+            SyncActionDecision.DELETE_LOCAL_ALREADY_ON_DRIVE -> {
+                val remote = task.remoteFile
+                    ?: throw IOException("Cannot remove local file without verified Drive copy")
+                val fileSize = file.length()
+                if (file.exists() && !file.delete()) {
+                    throw IOException("Failed to delete local copy already backed up on Drive: ${file.name}")
+                }
+                syncedDao.delete(file.path)
+                atomicMoved.incrementAndGet()
+                logDao.removeFailed(file.path)
+                logDao.insert(
+                    SyncLog(
+                        fileName = file.name,
+                        filePath = file.path,
+                        action = "moved_to_drive",
+                        fileSize = if (fileSize > 0L) fileSize else remote.size,
+                        syncPairName = task.pair.localDisplayName
+                    )
+                )
+            }
+
+            SyncActionDecision.DOWNLOAD_NEW,
+            SyncActionDecision.DOWNLOAD_UPDATE -> {
+                val remote = task.remoteFile
+                    ?: throw IOException("Missing Drive metadata for download: ${file.name}")
+                val downloaded = uploadManager.downloadFile(
+                    driveFileId = remote.id,
+                    destinationFile = file,
+                    expectedSize = remote.size,
+                    remoteModifiedTimeMs = remote.modifiedTimeMs,
+                    progressListener = progressCallback
+                )
+                syncedDao.upsert(
+                    SyncedFile(
+                        localPath = downloaded.path,
+                        driveFileId = remote.id,
+                        driveFolderId = remote.parentFolderId,
+                        size = downloaded.length(),
+                        lastModified = downloaded.lastModified(),
+                        syncedAt = now
+                    )
+                )
+                atomicDownloaded.incrementAndGet()
+                logDao.removeFailed(downloaded.path)
+                logDao.insert(
+                    SyncLog(
+                        fileName = downloaded.name,
+                        filePath = downloaded.path,
+                        action = "downloaded",
+                        fileSize = downloaded.length(),
+                        syncPairName = task.pair.localDisplayName
+                    )
+                )
+            }
+
+            SyncActionDecision.DOWNLOAD_AND_TRASH_REMOTE -> {
+                val remote = task.remoteFile
+                    ?: throw IOException("Missing Drive metadata for move to device: ${file.name}")
+                val downloaded = uploadManager.downloadFile(
+                    driveFileId = remote.id,
+                    destinationFile = file,
+                    expectedSize = remote.size,
+                    remoteModifiedTimeMs = remote.modifiedTimeMs,
+                    progressListener = progressCallback
+                )
+                if (!downloaded.exists() || (remote.size > 0L && downloaded.length() != remote.size)) {
+                    throw IOException("Downloaded file verification failed before trashing Drive copy")
+                }
+                uploadManager.trashFile(remote.id)
+                syncedDao.delete(downloaded.path)
+                atomicMoved.incrementAndGet()
+                logDao.removeFailed(downloaded.path)
+                logDao.insert(
+                    SyncLog(
+                        fileName = downloaded.name,
+                        filePath = downloaded.path,
+                        action = "moved_to_local",
+                        fileSize = downloaded.length(),
+                        syncPairName = task.pair.localDisplayName
+                    )
+                )
+            }
+
+            SyncActionDecision.TRASH_REMOTE_ALREADY_ON_LOCAL -> {
+                val remote = task.remoteFile
+                    ?: throw IOException("Missing Drive metadata to trash remote duplicate: ${file.name}")
+                uploadManager.trashFile(remote.id)
+                syncedDao.delete(file.path)
+                atomicMoved.incrementAndGet()
+                logDao.removeFailed(file.path)
+                logDao.insert(
+                    SyncLog(
+                        fileName = file.name,
+                        filePath = file.path,
+                        action = "moved_to_local",
+                        fileSize = remote.size,
+                        syncPairName = task.pair.localDisplayName
+                    )
+                )
+            }
+
+            SyncActionDecision.SKIP -> Unit
+        }
     }
 
     private fun buildOutputData(totalFiles: Int) = Data.Builder()
         .putString(KEY_STATUS, STATUS_COMPLETE)
         .putInt(KEY_FILES_UPLOADED, atomicUploaded.get())
+        .putInt(KEY_FILES_DOWNLOADED, atomicDownloaded.get())
+        .putInt(KEY_FILES_MOVED, atomicMoved.get())
         .putInt(KEY_FILES_SKIPPED, atomicSkipped.get())
         .putInt(KEY_FILES_FAILED, atomicFailed.get())
         .putInt(KEY_FILES_TOTAL, totalFiles)
         .build()
 
     private suspend fun reportProgress(
-        status: String, currentFile: String, currentPair: String,
-        done: Int, total: Int, uploaded: Int, skipped: Int, failed: Int
+        status: String,
+        currentFile: String,
+        currentPair: String,
+        done: Int,
+        total: Int
     ) {
         runCatching {
             setProgress(
@@ -492,9 +766,11 @@ class SyncWorker(
                     .putString(KEY_CURRENT_PAIR, currentPair)
                     .putInt(KEY_FILES_DONE, done)
                     .putInt(KEY_FILES_TOTAL, total)
-                    .putInt(KEY_FILES_UPLOADED, uploaded)
-                    .putInt(KEY_FILES_SKIPPED, skipped)
-                    .putInt(KEY_FILES_FAILED, failed)
+                    .putInt(KEY_FILES_UPLOADED, atomicUploaded.get())
+                    .putInt(KEY_FILES_DOWNLOADED, atomicDownloaded.get())
+                    .putInt(KEY_FILES_MOVED, atomicMoved.get())
+                    .putInt(KEY_FILES_SKIPPED, atomicSkipped.get())
+                    .putInt(KEY_FILES_FAILED, atomicFailed.get())
                     .putInt(KEY_ACTIVE_COUNT, 0)
                     .build()
             )
@@ -502,8 +778,11 @@ class SyncWorker(
     }
 
     private suspend fun reportProgressWithSlots(
-        status: String, currentFile: String, currentPair: String,
-        done: Int, total: Int, uploaded: Int, skipped: Int, failed: Int
+        status: String,
+        currentFile: String,
+        currentPair: String,
+        done: Int,
+        total: Int
     ) {
         runCatching {
             val builder = Data.Builder()
@@ -512,9 +791,11 @@ class SyncWorker(
                 .putString(KEY_CURRENT_PAIR, currentPair)
                 .putInt(KEY_FILES_DONE, done)
                 .putInt(KEY_FILES_TOTAL, total)
-                .putInt(KEY_FILES_UPLOADED, uploaded)
-                .putInt(KEY_FILES_SKIPPED, skipped)
-                .putInt(KEY_FILES_FAILED, failed)
+                .putInt(KEY_FILES_UPLOADED, atomicUploaded.get())
+                .putInt(KEY_FILES_DOWNLOADED, atomicDownloaded.get())
+                .putInt(KEY_FILES_MOVED, atomicMoved.get())
+                .putInt(KEY_FILES_SKIPPED, atomicSkipped.get())
+                .putInt(KEY_FILES_FAILED, atomicFailed.get())
                 .putInt(KEY_ACTIVE_COUNT, activeSlots.size)
 
             for (i in SLOT_KEYS.indices) {
@@ -523,7 +804,7 @@ class SyncWorker(
                 if (slot != null) {
                     builder.putString(
                         key,
-                        TransferSlotParser.encodeSlot(slot.fileName, slot.bytesUploaded, slot.totalBytes)
+                        TransferSlotParser.encodeSlot(slot.fileName, slot.bytesTransferred, slot.totalBytes)
                     )
                 } else {
                     builder.putString(key, "")

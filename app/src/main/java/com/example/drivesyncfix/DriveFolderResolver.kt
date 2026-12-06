@@ -9,10 +9,18 @@ import com.google.api.services.drive.model.File as DriveFile
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
+data class RemoteDriveFile(
+    val id: String,
+    val name: String,
+    val relativePath: String,
+    val parentFolderId: String,
+    val size: Long,
+    val modifiedTimeMs: Long
+)
+
 /**
- * Resolves local folder paths to Drive folder IDs, creating folders as needed.
- * Uses the Google Drive client library for batch folder listing — one API call
- * per folder fetches up to 1000 files, cached in memory for instant lookups.
+ * Resolves local folder paths to Drive folder IDs, creating folders as needed,
+ * and supports recursive Drive folder listing for bidirectional and download/move sync modes.
  *
  * Thread-safe for parallel operations.
  */
@@ -23,9 +31,11 @@ class DriveFolderResolver(
     companion object {
         private const val TAG = "DriveFolderResolver"
         private const val PAGE_SIZE = 1000
+        private const val FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
+        private const val GOOGLE_APPS_MIME_PREFIX = "application/vnd.google-apps."
     }
 
-    // Thread-safe caches
+    // Thread-safe caches: relative folder path ("" for root, "/" separator) -> Drive folder ID
     private val folderCache = ConcurrentHashMap<String, String>().apply {
         put("", rootFolderId)
     }
@@ -72,29 +82,30 @@ class DriveFolderResolver(
     }
 
     fun resolveFolderFor(relativeFilePath: String): String {
-        val parentPath = File(relativeFilePath).parent ?: return rootFolderId
+        val normalized = relativeFilePath.replace('\\', '/')
+        val parentPath = File(normalized).parent?.replace('\\', '/') ?: return rootFolderId
         return resolvePath(parentPath)
     }
 
     @Synchronized
     fun resolvePath(path: String): String {
-        folderCache[path]?.let { return it }
+        val normalized = path.replace('\\', '/').trim('/')
+        if (normalized.isEmpty()) return rootFolderId
+        folderCache[normalized]?.let { return it }
 
-        val parentPath = File(path).parent ?: ""
+        val parentPath = File(normalized).parent?.replace('\\', '/') ?: ""
         val parentId = if (parentPath.isEmpty()) rootFolderId else resolvePath(parentPath)
-        val folderName = File(path).name
+        val folderName = File(normalized).name
 
         val existingId = findChildFolder(parentId, folderName)
         val folderId = existingId ?: createFolder(parentId, folderName)
 
-        folderCache[path] = folderId
+        folderCache[normalized] = folderId
         return folderId
     }
 
     /**
      * Checks if a file with this name and size exists on Drive.
-     * On first call per folder, batch-fetches ALL files (paginated).
-     * Subsequent lookups are instant HashMap lookups.
      */
     fun findExistingFile(folderId: String, fileName: String, fileSize: Long): String? {
         val contents = getFolderContents(folderId)
@@ -117,7 +128,7 @@ class DriveFolderResolver(
         try {
             do {
                 val result = drive.files().list()
-                    .setQ("'$folderId' in parents and trashed = false and mimeType != 'application/vnd.google-apps.folder'")
+                    .setQ("'$folderId' in parents and trashed = false and mimeType != '$FOLDER_MIME_TYPE'")
                     .setFields("nextPageToken, files(id, name, size)")
                     .setPageSize(PAGE_SIZE)
                     .apply { if (pageToken != null) this.pageToken = pageToken }
@@ -142,6 +153,107 @@ class DriveFolderResolver(
         return fileMap
     }
 
+    /**
+     * Lists all binary files and child folders inside [folderId] with size and modifiedTime metadata.
+     * Native Google Docs/Sheets/Slides items (which lack binary size) are skipped safely.
+     */
+    fun listFolderEntriesDetailed(
+        folderId: String,
+        relativePrefix: String = ""
+    ): Pair<List<RemoteDriveFile>, List<Pair<String, String>>> {
+        val drive = driveService
+        val files = mutableListOf<RemoteDriveFile>()
+        val childFolders = mutableListOf<Pair<String, String>>()
+        val cacheEntries = mutableMapOf<String, String>()
+        var pageToken: String? = null
+
+        do {
+            val result = drive.files().list()
+                .setQ("'$folderId' in parents and trashed = false")
+                .setFields("nextPageToken, files(id, name, size, modifiedTime, mimeType)")
+                .setPageSize(PAGE_SIZE)
+                .apply { if (pageToken != null) this.pageToken = pageToken }
+                .execute()
+
+            for (entry in result.files ?: emptyList()) {
+                val id = entry.id ?: continue
+                val name = entry.name ?: continue
+                val mime = entry.mimeType ?: ""
+
+                if (mime == FOLDER_MIME_TYPE) {
+                    childFolders.add(id to name)
+                } else if (!mime.startsWith(GOOGLE_APPS_MIME_PREFIX)) {
+                    val size = entry.getSize() ?: continue
+                    val modMs = entry.modifiedTime?.value ?: 0L
+                    val relPath = if (relativePrefix.isEmpty()) name else "$relativePrefix/$name"
+                    files.add(
+                        RemoteDriveFile(
+                            id = id,
+                            name = name,
+                            relativePath = relPath,
+                            parentFolderId = folderId,
+                            size = size,
+                            modifiedTimeMs = modMs
+                        )
+                    )
+                    cacheEntries["$name|$size"] = id
+                }
+            }
+
+            pageToken = result.nextPageToken
+        } while (pageToken != null)
+
+        folderContentsCache[folderId] = cacheEntries
+        return files to childFolders
+    }
+
+    /**
+     * Recursively enumerates all downloadable binary files under [folderId],
+     * respecting exclusion rules and populating [folderCache] as it traverses.
+     */
+    fun listAllFilesRecursively(
+        folderId: String = rootFolderId,
+        relativePrefix: String = "",
+        excludedDirNames: Set<String> = emptySet(),
+        excludedExtensions: Set<String> = emptySet(),
+        visitedFolderIds: MutableSet<String> = mutableSetOf()
+    ): List<RemoteDriveFile> {
+        if (!visitedFolderIds.add(folderId)) return emptyList()
+        if (relativePrefix.isNotEmpty()) {
+            folderCache[relativePrefix] = folderId
+        }
+
+        val normalizedExcludedDirs = excludedDirNames.map { it.lowercase() }.toSet()
+        val normalizedExcludedExts = excludedExtensions.map { it.lowercase().trimStart('.') }.toSet()
+
+        val result = mutableListOf<RemoteDriveFile>()
+        val (directFiles, subFolders) = listFolderEntriesDetailed(folderId, relativePrefix)
+
+        for (file in directFiles) {
+            if (file.name.startsWith(".")) continue
+            val ext = file.name.substringAfterLast('.', "").lowercase()
+            if (ext.isNotEmpty() && ext in normalizedExcludedExts) continue
+            result.add(file)
+        }
+
+        for ((childId, childName) in subFolders) {
+            if (childName.startsWith(".")) continue
+            if (childName.lowercase() in normalizedExcludedDirs) continue
+            val childPrefix = if (relativePrefix.isEmpty()) childName else "$relativePrefix/$childName"
+            result.addAll(
+                listAllFilesRecursively(
+                    folderId = childId,
+                    relativePrefix = childPrefix,
+                    excludedDirNames = excludedDirNames,
+                    excludedExtensions = excludedExtensions,
+                    visitedFolderIds = visitedFolderIds
+                )
+            )
+        }
+
+        return result
+    }
+
     @Synchronized
     fun addToCache(folderId: String, fileName: String, fileSize: Long, fileId: String) {
         val contents = (folderContentsCache[folderId] ?: emptyMap()).toMutableMap()
@@ -153,7 +265,7 @@ class DriveFolderResolver(
         val drive = driveService
         val safeName = name.replace("'", "\\'")
         val result = drive.files().list()
-            .setQ("'$parentId' in parents and name = '$safeName' and mimeType = 'application/vnd.google-apps.folder' and trashed = false")
+            .setQ("'$parentId' in parents and name = '$safeName' and mimeType = '$FOLDER_MIME_TYPE' and trashed = false")
             .setFields("files(id)")
             .setPageSize(1)
             .execute()
@@ -165,7 +277,7 @@ class DriveFolderResolver(
         val drive = driveService
         val folderMetadata = DriveFile().apply {
             this.name = name
-            this.mimeType = "application/vnd.google-apps.folder"
+            this.mimeType = FOLDER_MIME_TYPE
             this.parents = listOf(parentId)
         }
         val folder = drive.files().create(folderMetadata)
